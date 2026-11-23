@@ -108,18 +108,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn data_dir_honours_override() {
-        // Safety: variable de entorno de proceso, en un test que no corre en
-        // paralelo con otros que lean la misma var (ver `subdirs_hang_off_data_dir`).
+    fn data_dir_and_subdirs_follow_the_override() {
+        // Un solo test: las variables de entorno son estado global del proceso
+        // y dos tests en paralelo se pisan (carrera real que apareció acá).
         unsafe { std::env::set_var("FREEREELS_DATA_DIR", "/tmp/freereels-test") };
         assert_eq!(data_dir(), PathBuf::from("/tmp/freereels-test"));
         assert_eq!(tools_dir(), PathBuf::from("/tmp/freereels-test/tools"));
         assert_eq!(clips_dir(), PathBuf::from("/tmp/freereels-test/clips"));
-        unsafe { std::env::remove_var("FREEREELS_DATA_DIR") };
-    }
 
-    #[test]
-    fn subdirs_hang_off_data_dir() {
         unsafe { std::env::remove_var("FREEREELS_DATA_DIR") };
         let root = data_dir();
         assert_eq!(tools_dir(), root.join("tools"));

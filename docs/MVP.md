@@ -6,9 +6,10 @@
 
 ## Definición de "MVP funciona"
 
-Con un video local de 5-15 min y una key de AssemblyAI:
+Con un video local de 5-15 min y una key de AssemblyAI, **desde la ventana de
+la app**:
 
-1. El comando corre sin intervención.
+1. La app corre sin intervención ni terminal.
 2. Salen 2-5 clips en una carpeta, cada uno de 15-45 s.
 3. Cada clip es **1080×1920** (no estirado, no con barras).
 4. Los subtítulos se ven y están sincronizados (±150 ms).
@@ -22,9 +23,9 @@ pulida) **no es MVP**.
 
 | Decisión | Elección | Por qué |
 |---|---|---|
-| Interfaz primero | **CLI** | Valida el pipeline en 1 día en vez de 2 semanas. La UI consume el mismo `pipeline.rs` después. |
+| Interfaz | **UI desde el día 1**, muy básica | El producto es una app de escritorio. Un CLI validaría el pipeline antes, pero deja todo el riesgo de integración con la UI para el final. |
 | ffmpeg | **Del sistema** (PATH) o `FREEREELS_FFMPEG` | Ya hay doctor que lo detecta y avisa. Auto-descarga es empaquetado, no MVP. |
-| API key | **Variable de entorno** en el CLI; keychain en la UI | Evita construir la pantalla de setup antes de saber si el pipeline sirve. |
+| API key | **Pantalla de setup + keychain** | Es la primera cosa que ve el usuario y define si la app arranca o no. |
 | Transcripción | AssemblyAI | Ya está implementada; solo le falta separar el parseo. |
 | Selección | **Heurística** | Ya tiene tests. El LLM se conecta después sin cambiar el pipeline. |
 | Crop | **Centrado** | YuNet queda para después. Centrado es correcto para entrevistas a una cámara. |
@@ -157,19 +158,21 @@ impl Pipeline {
 
 ### Fase 3 — CLI (medio día)
 
-**T9. `bin/freereels-cli.rs`** · 1-2 h
+**T9. Pantalla de setup** · `src/app.rs` + `bin/main.rs` · 3 h
 
-```bash
-ASSEMBLYAI_API_KEY=... cargo run --bin freereels -- video.mp4
-# opcional: --out <dir> --clips 3
-```
+- Estado: key en keychain ✅/❌, doctor de ffmpeg ✅/❌ con **qué falta**.
+- Input de la key (oculto) + "Guardar" → `config::Keychain`.
+- "Generar" deshabilitado hasta que ambos estén OK.
+- *DoD*: sin key y sin ffmpeg, la app explica exactamente qué falta y no deja
+  avanzar. Con ambos, pasa a "elegí un video".
 
-- Lee la key de `ASSEMBLYAI_API_KEY` (y `FREEREELS_FFMPEG` heredado).
-- Corre el doctor de ffmpeg **primero**: si falta libass, falla con un mensaje
-  claro antes de gastar 10 minutos transcribiendo.
-- Imprime progreso a stderr, rutas de los clips a stdout (pipeable).
-- *DoD*: `--help`, sin key, sin ffmpeg y argumento faltante dan mensajes
-  distintos y accionables.
+**T9b. Elegir y analizar video** · `src/app.rs` + `bin/main.rs` · 3 h
+
+- Input de ruta + "Analizar" → `ffmpeg::probe_video` en `spawn_blocking`.
+- Muestra `1920×1080 → recorte 606×1080 → salida 1080×1920` **antes** de
+  generar: si el encuadre va a estar mal, el usuario lo ve antes de esperar
+  10 minutos.
+- *DoD*: elegir un archivo inválido muestra el error de ffmpeg, no un panic.
 
 ---
 
@@ -229,14 +232,17 @@ ASSEMBLYAI_API_KEY=... cargo run --bin freereels -- video.mp4
 ## Camino crítico
 
 ```
-T3 (parseo) → T4 (render_clip) → T6 (pipeline) → T9 (CLI) → T10 (verificar)
+T3 (parseo) → T4 (render_clip) → T6 (pipeline) → T13 (wiring UI) → T10 (verificar)
+
+T9/T9b (setup + analizar) ya están hechos y no bloquean: la UI existe desde el
+principio, y el botón "Generar" espera al motor de render.
 ```
 
 Nada de esto se puede saltear ni paralelizar. Todo lo demás (UI, títulos,
 metadatos) puede ir en paralelo o después.
 
-**Estimación total:** ~5 días de trabajo efectivo hasta "MVP que funciona",
-+2 días si se incluye la UI.
+**Estimación total:** ~4-5 días de trabajo efectivo hasta "MVP que funciona"
+con UI (la UI base ya está: T9 y T9b hechos).
 
 ## Riesgos y mitigación
 

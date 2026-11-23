@@ -9,6 +9,7 @@
 //! - **wasm**: cada módulo de lógica evita I/O directo (habla por traits o por
 //!   funciones puras), así una versión web futura no necesita reescribirlos.
 
+pub mod app;
 pub mod config;
 pub mod ffmpeg;
 pub mod model;

@@ -168,6 +168,86 @@ fn lists_token(haystack: &str, needle: &str) -> bool {
         .any(|token| token == needle)
 }
 
+/// Datos de un archivo de video.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VideoInfo {
+    pub width: u32,
+    pub height: u32,
+    pub duration_secs: f64,
+}
+
+/// Lee ancho, alto y duración con `ffmpeg -i`. No decodifica: ffmpeg imprime
+/// la metadata del stream y sale con error (no hay salida especificada), lo
+/// cual es esperado y no un fallo.
+pub fn probe_video(program: &Path, file: &Path) -> anyhow::Result<VideoInfo> {
+    let mut command = Command::new(program);
+    command.args(["-hide_banner", "-i"]).arg(file);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000);
+    }
+    let output = command
+        .output()
+        .map_err(|e| anyhow::anyhow!("no se pudo ejecutar {}: {e}", program.display()))?;
+    let log = String::from_utf8_lossy(&output.stderr);
+    parse_video_info(&log).ok_or_else(|| {
+        anyhow::anyhow!(
+            "no se pudieron leer dimensiones/duración de {}",
+            file.display()
+        )
+    })
+}
+
+/// Extrae `WxH` y `Duration: HH:MM:SS.cc` del log de ffmpeg. Puro, para poder
+/// testearlo con logs reales y rotos sin ejecutar nada.
+pub fn parse_video_info(log: &str) -> Option<VideoInfo> {
+    let mut width = None;
+    let mut height = None;
+
+    for token in log.split(|c: char| c.is_whitespace() || c == ',') {
+        // Los tokens de dimensiones son del estilo "1920x1080" y aparecen junto
+        // a "Video:", mientras que "0x1f" o "2x2" en otros contextos no.
+        let Some((w, h)) = token.split_once('x') else {
+            continue;
+        };
+        let (Ok(w), Ok(h)) = (w.parse::<u32>(), h.parse::<u32>()) else {
+            continue;
+        };
+        if w >= 16 && h >= 16 {
+            width = Some(w);
+            height = Some(h);
+            break;
+        }
+    }
+
+    let duration_secs = log
+        .split("Duration:")
+        .nth(1)
+        .and_then(|rest| rest.split(',').next())
+        .and_then(parse_hms);
+
+    Some(VideoInfo {
+        width: width?,
+        height: height?,
+        duration_secs: duration_secs?,
+    })
+}
+
+/// `HH:MM:SS.cc` → segundos. `N/A` y basura devuelven `None`.
+fn parse_hms(text: &str) -> Option<f64> {
+    let text = text.trim();
+    let mut parts = text.split(':');
+    let hours: f64 = parts.next()?.trim().parse().ok()?;
+    let minutes: f64 = parts.next()?.trim().parse().ok()?;
+    let seconds: f64 = parts.next()?.trim().parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let total = hours * 3600.0 + minutes * 60.0 + seconds;
+    total.is_finite().then_some(total)
+}
+
 /// Todo lo que la UI necesita para decidir si puede correr.
 #[derive(Debug, Clone)]
 pub struct DoctorReport {
@@ -255,5 +335,45 @@ mod tests {
         };
         assert!(c.is_ready());
         assert!(c.missing().is_empty());
+    }
+
+    #[test]
+    fn parses_video_info_from_real_ffmpeg_log() {
+        // Extracto real del stderr de `ffmpeg -i`.
+        let log = "\
+Input #0, mov,mp4,m4a,3gp,3g2,mj2, from 'clip.mp4':
+  Metadata:
+    major_brand     : isom
+  Duration: 00:01:32.45, start: 0.000000, bitrate: 1234 kb/s
+  Stream #0:0[0x1](und): Video: h264 (High), yuv420p(tv, progressive), 1920x1080, 30 fps
+";
+        let info = parse_video_info(log).expect("debe parsear");
+        assert_eq!(info.width, 1920);
+        assert_eq!(info.height, 1080);
+        assert!((info.duration_secs - 92.45).abs() < 1e-6);
+    }
+
+    #[test]
+    fn rejects_logs_without_video_stream() {
+        let log = "Input #0, mp3:\n  Duration: 00:03:00.00, bitrate: 128 kb/s\n";
+        assert!(
+            parse_video_info(log).is_none(),
+            "sin dimensiones no hay info"
+        );
+    }
+
+    #[test]
+    fn duration_na_is_rejected() {
+        let log = "Duration: N/A, start: 0.0\n Video: h264, 1280x720";
+        assert!(parse_video_info(log).is_none());
+    }
+
+    #[test]
+    fn hms_parsing_is_strict() {
+        assert_eq!(parse_hms("00:00:02.00"), Some(2.0));
+        assert_eq!(parse_hms("01:02:03.50"), Some(3723.5));
+        assert_eq!(parse_hms("N/A"), None);
+        assert_eq!(parse_hms("1:2"), None);
+        assert_eq!(parse_hms("1:2:3:4"), None);
     }
 }
