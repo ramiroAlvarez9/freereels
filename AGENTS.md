@@ -85,7 +85,10 @@ trabaja después; el prototipo arranca con crop centrado.
 
 1. **Entrada** → URL de YouTube (yt-dlp) o archivo local.
 2. **Transcribir** → AssemblyAI, timestamps por palabra.
-3. **Seleccionar** → el LLM elige 2-5 segmentos "virales" (15-45 s). Fallback heurístico si no hay key de LLM.
+3. **Seleccionar** → el LLM elige los segmentos. **La duración la decide el
+   LLM**: no hay rango impuesto. `select::sanitize_segments` solo descarta
+   basura (rangos invertidos, tiempos fuera del video) y deduplica solapados.
+   Fallback heurístico si no hay key de LLM.
 4. **Renderizar** → ffmpeg hace crop a 9:16 (`render.rs` + `subtitle.rs`) y
    quema subtítulos sincronizados por palabra (ASS vía libass).
 5. **Exportar** → los clips se escriben en `paths::clips_dir()`; metadatos en JSON.

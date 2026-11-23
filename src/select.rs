@@ -9,13 +9,22 @@ const ANTHROPIC_MODEL: &str = "claude-3-5-haiku-latest";
 const GOOGLE_MODEL: &str = "gemini-1.5-flash";
 const OLLAMA_MODEL: &str = "llama3.1";
 
-const MIN_SEGMENT_MS: u64 = 15_000;
-const MAX_SEGMENT_MS: u64 = 45_000;
-const MAX_SEGMENTS: usize = 5;
+/// Límites de la **heurística** (fallback sin LLM). No son reglas del
+/// producto: cuando elige el LLM, su duración manda y no se recorta a este
+/// rango. El render tarda lo que dure lo elegido.
+const HEURISTIC_MIN_MS: u64 = 15_000;
+const HEURISTIC_MAX_MS: u64 = 45_000;
+/// Tope de clips por video. Es un límite de cantidad, no de duración.
+pub const DEFAULT_MAX_CLIPS: usize = 5;
+
+/// Piso de cordura: un segmento de menos de esto es un error de parseo, no una
+/// decisión editorial. No es un mínimo de producto.
+pub const MIN_SANE_SEGMENT_MS: u64 = 1_000;
 
 const SYSTEM_PROMPT: &str = "\
 You are a short-form video editor. Given a transcript with millisecond timestamps, \
-choose the 2-5 most engaging, self-contained segments (15-45 seconds) that would make \
+choose the 2-5 most engaging, self-contained segments (typically 15-45 seconds, but \
+trust your editorial judgment: a longer segment is fine if it needs the room) that would make \
 viral vertical clips. Return ONLY a JSON array of objects, no prose, no markdown: \
 [{\"start_ms\": number, \"end_ms\": number, \"title\": \"3-9 words, in the transcript's language\", \
 \"reason\": \"one short sentence\"}]. Times must be within the transcript bounds and non-overlapping.";
@@ -68,25 +77,28 @@ fn group_phrases(words: &[Word]) -> Vec<Phrase> {
     phrases
 }
 
-/// Heuristic fallback (no LLM): greedily build 15-45s segments from phrases.
+/// Heuristic fallback (no LLM): build segments of 15-45 s from phrases.
+///
+/// Los límites son de la heurística, no del producto: existen para tener algo
+/// razonable sin LLM, no para imponer una duración.
 pub fn select_heuristic(words: &[Word]) -> Vec<Segment> {
     let phrases = group_phrases(words);
     let mut segments: Vec<Segment> = Vec::new();
 
     let mut i = 0;
-    while i < phrases.len() && segments.len() < MAX_SEGMENTS {
+    while i < phrases.len() && segments.len() < DEFAULT_MAX_CLIPS {
         let start_ms = phrases[i].start_ms;
         let mut end_ms = phrases[i].end_ms;
         let mut title_parts = vec![phrases[i].text.clone()];
 
         let mut j = i + 1;
-        while j < phrases.len() && end_ms - start_ms < MAX_SEGMENT_MS {
+        while j < phrases.len() && end_ms - start_ms < HEURISTIC_MAX_MS {
             end_ms = phrases[j].end_ms;
             title_parts.push(phrases[j].text.clone());
             j += 1;
         }
 
-        if end_ms - start_ms >= MIN_SEGMENT_MS {
+        if end_ms - start_ms >= HEURISTIC_MIN_MS {
             let mut title = title_parts.join(" ");
             if title.chars().count() > 60 {
                 title = title.chars().take(60).collect();
@@ -137,7 +149,73 @@ pub async fn select_with_llm(
         }
     };
 
-    parse_segments(&raw)
+    let segments = parse_segments(&raw)?;
+    Ok(sanitize_segments(
+        segments,
+        transcript_end_ms(words),
+        DEFAULT_MAX_CLIPS,
+    ))
+}
+
+/// Fin del contenido hablado: el techo natural de un segmento. Un clip no
+/// puede empezar después de la última palabra.
+pub fn transcript_end_ms(words: &[Word]) -> u64 {
+    words.iter().map(|w| w.end_ms).max().unwrap_or(0)
+}
+
+/// Ajusta lo que devolvió el LLM a algo renderizable, **sin imponer duración**.
+///
+/// Reglas, en orden:
+/// 1. Tirar segmentos con tiempo inválido (`end <= start`).
+/// 2. Acotarlos a la duración real del video (el LLM inventa tiempos).
+/// 3. Tirar los que quedaron por debajo del piso de cordura.
+/// 4. Quedarse con el primero de cada par que se solape más de la mitad.
+/// 5. Cortar la lista al máximo pedido.
+///
+/// Un segmento de 90 s se **conserva**: la duración la decide el LLM, y el
+/// render tarda lo que dure lo elegido. Acotarla acá sería una regla que nadie
+/// pidió.
+pub fn sanitize_segments(
+    segments: Vec<Segment>,
+    source_duration_ms: u64,
+    max_clips: usize,
+) -> Vec<Segment> {
+    let mut cleaned: Vec<Segment> = Vec::new();
+
+    for mut segment in segments {
+        if segment.end_ms <= segment.start_ms {
+            continue;
+        }
+        // Acotar al video real. Si empieza después del final, no existe.
+        if segment.start_ms >= source_duration_ms {
+            continue;
+        }
+        segment.end_ms = segment.end_ms.min(source_duration_ms);
+        if segment.end_ms.saturating_sub(segment.start_ms) < MIN_SANE_SEGMENT_MS {
+            continue;
+        }
+        if cleaned.iter().any(|kept| overlaps_most_of(kept, &segment)) {
+            continue;
+        }
+        cleaned.push(segment);
+        if cleaned.len() >= max_clips {
+            break;
+        }
+    }
+
+    cleaned
+}
+
+/// ¿Se solapan más de la mitad del más corto de los dos?
+fn overlaps_most_of(a: &Segment, b: &Segment) -> bool {
+    let overlap_start = a.start_ms.max(b.start_ms);
+    let overlap_end = a.end_ms.min(b.end_ms);
+    if overlap_end <= overlap_start {
+        return false;
+    }
+    let overlap = overlap_end - overlap_start;
+    let shorter = (a.end_ms - a.start_ms).min(b.end_ms - b.start_ms);
+    overlap * 2 > shorter
 }
 
 fn extract_json(raw: &str) -> &str {
@@ -298,6 +376,84 @@ mod tests {
         let segments = select_heuristic(&words);
         assert_eq!(segments.len(), 1);
         assert_eq!(segments[0].start_ms, 0);
-        assert!(segments[0].end_ms - segments[0].start_ms >= MIN_SEGMENT_MS);
+        assert!(segments[0].end_ms - segments[0].start_ms >= HEURISTIC_MIN_MS);
+    }
+
+    fn segment(start: u64, end: u64) -> Segment {
+        Segment {
+            start_ms: start,
+            end_ms: end,
+            title: "t".into(),
+            reason: "r".into(),
+        }
+    }
+
+    #[test]
+    fn sanitize_keeps_a_long_segment() {
+        // 90 s: lo que una regla estricta de 45 s habría recortado.
+        let kept = sanitize_segments(vec![segment(0, 90_000)], 600_000, 5);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].end_ms, 90_000);
+    }
+
+    #[test]
+    fn sanitize_clamps_to_the_source_duration() {
+        let kept = sanitize_segments(vec![segment(590_000, 999_000)], 600_000, 5);
+        assert_eq!(kept[0].end_ms, 600_000);
+    }
+
+    #[test]
+    fn sanitize_drops_inverted_and_empty_ranges() {
+        let kept = sanitize_segments(
+            vec![segment(5_000, 5_000), segment(9_000, 3_000)],
+            600_000,
+            5,
+        );
+        assert!(kept.is_empty());
+    }
+
+    #[test]
+    fn sanitize_drops_segments_beyond_the_source() {
+        let kept = sanitize_segments(vec![segment(700_000, 720_000)], 600_000, 5);
+        assert!(kept.is_empty());
+    }
+
+    #[test]
+    fn sanitize_drops_suspiciously_short_segments() {
+        let kept = sanitize_segments(vec![segment(1_000, 1_200)], 600_000, 5);
+        assert!(kept.is_empty());
+    }
+
+    #[test]
+    fn sanitize_deduplicates_heavy_overlap_keeping_the_first() {
+        let kept = sanitize_segments(vec![segment(0, 30_000), segment(2_000, 32_000)], 600_000, 5);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].start_ms, 0);
+    }
+
+    #[test]
+    fn sanitize_allows_adjacent_segments() {
+        let kept = sanitize_segments(
+            vec![segment(0, 30_000), segment(30_000, 60_000)],
+            600_000,
+            5,
+        );
+        assert_eq!(kept.len(), 2, "tocarse no es solaparse");
+    }
+
+    #[test]
+    fn sanitize_respects_the_clip_cap() {
+        let many: Vec<Segment> = (0..10)
+            .map(|i| segment(i * 60_000, i * 60_000 + 30_000))
+            .collect();
+        let kept = sanitize_segments(many, 600_000, 3);
+        assert_eq!(kept.len(), 3);
+    }
+
+    #[test]
+    fn transcript_end_is_the_last_word_end() {
+        let words = vec![word("a", 0, 1_000), word("b", 1_000, 2_500)];
+        assert_eq!(transcript_end_ms(&words), 2_500);
+        assert_eq!(transcript_end_ms(&[]), 0);
     }
 }

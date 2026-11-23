@@ -10,7 +10,10 @@ Con un video local de 5-15 min y una key de AssemblyAI, **desde la ventana de
 la app**:
 
 1. La app corre sin intervención ni terminal.
-2. Salen 2-5 clips en una carpeta, cada uno de 15-45 s.
+2. Salen clips en una carpeta. **La cantidad y la duración las decide el LLM**
+   (o la heurística si no hay LLM); nosotros no imponemos un rango. Lo único
+   que garantizamos es que cada clip entre en el video y no sea un error de
+   parseo.
 3. Cada clip es **1080×1920** (no estirado, no con barras).
 4. Los subtítulos se ven y están sincronizados (±150 ms).
 5. El audio se escucha, sin clicks en los bordes.
