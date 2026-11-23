@@ -1,17 +1,14 @@
+//! Punto de entrada de la UI (iced). La lógica vive en la librería `freereels`.
+
 use iced::widget::{button, column, text, text_input, Column};
 use iced::Center;
 
-mod config;
-mod model;
-mod select;
-mod transcribe;
-
 fn main() -> iced::Result {
-    iced::run(FreeReels::update, FreeReels::view)
+    iced::run(App::update, App::view)
 }
 
 #[derive(Default)]
-struct FreeReels {
+struct App {
     url: String,
     status: String,
 }
@@ -22,7 +19,7 @@ enum Message {
     Start,
 }
 
-impl FreeReels {
+impl App {
     fn update(&mut self, message: Message) {
         match message {
             Message::UrlChanged(value) => self.url = value,

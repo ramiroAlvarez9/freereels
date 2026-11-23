@@ -56,10 +56,10 @@ fn group_phrases(words: &[Word]) -> Vec<Phrase> {
                 p.text.push_str(text);
             }
         }
-        if is_sentence_end(text) {
-            if let Some(p) = cur.take() {
-                phrases.push(p);
-            }
+        if is_sentence_end(text)
+            && let Some(p) = cur.take()
+        {
+            phrases.push(p);
         }
     }
     if let Some(p) = cur.take() {
@@ -179,7 +179,12 @@ async fn openai_chat(key: &str, model: &str, system: &str, user: &str) -> anyhow
         .to_string())
 }
 
-async fn anthropic_chat(key: &str, model: &str, system: &str, user: &str) -> anyhow::Result<String> {
+async fn anthropic_chat(
+    key: &str,
+    model: &str,
+    system: &str,
+    user: &str,
+) -> anyhow::Result<String> {
     let resp: serde_json::Value = reqwest::Client::new()
         .post("https://api.anthropic.com/v1/messages")
         .header("x-api-key", key)
@@ -195,7 +200,10 @@ async fn anthropic_chat(key: &str, model: &str, system: &str, user: &str) -> any
         .error_for_status()?
         .json()
         .await?;
-    Ok(resp["content"][0]["text"].as_str().unwrap_or("").to_string())
+    Ok(resp["content"][0]["text"]
+        .as_str()
+        .unwrap_or("")
+        .to_string())
 }
 
 async fn google_chat(key: &str, model: &str, system: &str, user: &str) -> anyhow::Result<String> {
@@ -242,7 +250,10 @@ async fn ollama_chat(
         .error_for_status()?
         .json()
         .await?;
-    Ok(resp["message"]["content"].as_str().unwrap_or("").to_string())
+    Ok(resp["message"]["content"]
+        .as_str()
+        .unwrap_or("")
+        .to_string())
 }
 
 #[cfg(test)]

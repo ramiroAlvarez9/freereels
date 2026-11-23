@@ -115,7 +115,13 @@ fn decode(t: &Tensors, scale: f32, off_x: f32, off_y: f32) -> Vec<Det> {
                 // Letterbox → píxeles del fuente.
                 let x = (cx - w / 2.0 - off_x) / scale;
                 let y = (cy - h / 2.0 - off_y) / scale;
-                dets.push(Det { x, y, w: w / scale, h: h / scale, score });
+                dets.push(Det {
+                    x,
+                    y,
+                    w: w / scale,
+                    h: h / scale,
+                    score,
+                });
             }
         }
     }
@@ -153,7 +159,10 @@ fn main() -> TractResult<()> {
     let outs = outs.unwrap();
     let views: Vec<_> = outs
         .iter()
-        .map(|o| o.to_plain_array_view::<f32>().map(|v| v.iter().copied().collect::<Vec<f32>>()))
+        .map(|o| {
+            o.to_plain_array_view::<f32>()
+                .map(|v| v.iter().copied().collect::<Vec<f32>>())
+        })
         .collect::<Result<Vec<_>, _>>()?;
 
     let t = Tensors {

@@ -53,25 +53,42 @@ un segundo proceso, está fuera de alcance.
        └─────────────────────────────────────────────┘
 ```
 
-Estructura de módulos planeada bajo `src/`:
+Estructura de módulos. **La lógica vive en la librería (`src/lib.rs`); el
+binario solo arma la UI.** Los tests de integración y una futura versión wasm
+solo pueden importar una librería, nunca un binario.
 
-- `main.rs` — punto de entrada; construye y ejecuta la app iced.
-- `app.rs` — estado iced: `State`, `Message`, `view`, `update`.
-- `config.rs` — selección de proveedor + lectura/escritura de keys en el keychain (keyring).
-- `jobs.rs` — cola de jobs en memoria; reporte de progreso hacia la UI.
-- `download.rs` — resolver entrada (URL de YouTube vía yt-dlp, o archivo local).
-- `transcribe.rs` — AssemblyAI: upload + poll + timestamps por palabra.
-- `select.rs` — selección de segmentos con LLM (OpenAI / Anthropic / Google / Ollama) + fallback heurístico.
-- `render.rs` — ffmpeg: crop 9:16 centrado + subtítulos ASS + export.
-- `model.rs` — tipos compartidos (Job, Clip, Segment, Word, Settings).
+```
+src/lib.rs            # exports de la librería
+src/model.rs          # tipos compartidos (Word, Segment, Clip, Job, Settings)
+src/paths.rs          # TODO rutas del app (data dir, tools, clips)
+src/ffmpeg.rs         # resolver+verificar el binario; doctor de capacidades
+src/config.rs         # SecretStore trait, Keychain, MemoryStore, LlmProvider
+src/transcribe.rs     # AssemblyAI: upload + poll + timestamps por palabra
+src/select.rs         # LLM (OpenAI/Anthropic/Google/Ollama) + heurística
+src/render.rs         # matemática de crop 9:16 (puro, sin IO)
+src/subtitle.rs       # generador .ass por palabra (puro, sin IO)
+bin/main.rs           # UI iced: estado, Message, view, update
+tests/                # integración con ffmpeg real y fixtures
+assets/models/        # YuNet (ONNX, MIT) para el crop por cara
+examples/             # spikes, no forman parte del producto
+```
+
+**Faltan todavía:** `jobs.rs` (cola en memoria), `download.rs` (yt-dlp),
+`face.rs` (tracking YuNet), `app.rs` (estado iced separado de la vista).
+
+**Decisión tomada:** el crop por detección de cara **se hace con YuNet**
+(ONNX vía `tract-onnx`, Rust puro, ~19 ms/frame, modelo de 232 KB embebido en
+`assets/models/`). No usamos MediaPipe ni Haar. El recorte de seguimiento se
+trabaja después; el prototipo arranca con crop centrado.
 
 ## El pipeline (núcleo)
 
 1. **Entrada** → URL de YouTube (yt-dlp) o archivo local.
 2. **Transcribir** → AssemblyAI, timestamps por palabra.
 3. **Seleccionar** → el LLM elige 2-5 segmentos "virales" (15-45 s). Fallback heurístico si no hay key de LLM.
-4. **Renderizar** → ffmpeg hace crop a 9:16 (crop centrado; el crop por detección de cara es una mejora futura) y quema subtítulos sincronizados por palabra (ASS vía libass).
-5. **Exportar** → los clips se escriben en el directorio de datos de la app; metadatos en JSON.
+4. **Renderizar** → ffmpeg hace crop a 9:16 (`render.rs` + `subtitle.rs`) y
+   quema subtítulos sincronizados por palabra (ASS vía libass).
+5. **Exportar** → los clips se escriben en `paths::clips_dir()`; metadatos en JSON.
 
 ## API keys (pantalla de setup)
 
@@ -82,14 +99,49 @@ Proveedores soportados:
 - Transcripción: AssemblyAI.
 - Selección (LLM): OpenAI, Anthropic, Google (Gemini) u Ollama (local).
 
+⚠️ `keyring` **necesita features explícitas** (`apple-native`,
+`windows-native`, `linux-native-sync-persistent`). Sin ellas compila el store
+`mock`, que no persiste y hace que `set_password` devuelva `Ok` mintiendo.
+
+Los tests usan `config::MemoryStore` (trait `SecretStore`), nunca el keychain
+real.
+
+## Testing
+
+Ver [`docs/TESTING.md`](docs/TESTING.md). Resumen:
+
+```bash
+cargo test              # 33 unitarios + 3 de integración con ffmpeg
+cargo test --lib        # solo los rápidos, sin ffmpeg
+cargo clippy --all-targets   # debe quedar limpio
+cargo fmt
+```
+
+Regla: **la lógica pura tiene unit test; lo que genera un comando externo tiene
+test de integración.** Si un test necesita una API key, primero hay que separar
+el parseo del transporte.
+
 ## Cómo compilar y correr
 
 ```bash
-cargo run              # debug
+cargo run              # debug (corre bin/main.rs)
 cargo build --release  # release
 ```
 
-El primer arranque descarga ffmpeg (y yt-dlp on demand) al directorio de datos de la app.
+## Portabilidad
+
+Objetivo: Windows y macOS. Convenciones obligatorias:
+
+- **Nunca** construir rutas con strings ni `/`. Todo sale de `paths.rs` y se
+  combina con `Path::join`.
+- Rutas específicas por SO se implementan en `paths::Platform` como enum, para
+  poder probar las tres plataformas desde una sola máquina.
+- Los binarios externos van a `paths::tools_dir()`, **no** al lado del
+  ejecutable (el `.app` de macOS es un bundle firmado; `Program Files` es de
+  solo lectura).
+- Código por plataforma va detrás de `#[cfg(...)]` y debe compilar (ver
+  `cargo check`); hoy no hay CI que lo verifique en Windows.
+
 
 ## Convenciones
 
@@ -106,11 +158,17 @@ Resumen:
 
 - [x] Scaffold (proyecto Cargo, AGENTS.md).
 - [x] Módulos: `model`, `config` (keyring), `transcribe` (AssemblyAI), `select` (LLM + heurística con tests).
-- [x] Ventana iced mínima (placeholder).
-- [ ] `render.rs` — ffmpeg: crop 9:16 + subtítulos ASS (PRÓXIMO PASO, núcleo del prototipo).
-- [ ] Runner mínimo que ejecute: archivo local → transcribir → seleccionar → renderizar.
+- [x] Refactor a librería + binario (`src/lib.rs` + `bin/main.rs`).
+- [x] `paths.rs` + `ffmpeg.rs`: rutas por SO y doctor de capacidades de ffmpeg.
+- [x] `render.rs`: matemática de crop 9:16 (par/impar, clamping, centrado por X).
+- [x] `subtitle.rs`: generador `.ass` con cues por palabra.
+- [x] Tests: 33 unitarios + 3 de integración contra ffmpeg real.
+- [x] Spike: YuNet corre en Rust puro (~19 ms/frame).
+- [ ] Runner `render_clip`: unir `render` + `subtitle` y escribir el mp4 (PRÓXIMO PASO).
+- [ ] Runner mínimo: archivo local → transcribir → seleccionar → renderizar.
 - [ ] Verificación end-to-end con un video local.
-- [ ] Después: `download.rs` (yt-dlp), pantalla de setup, UI de progreso, empaquetado.
+- [ ] Después: `face.rs` (crop por cara con YuNet), `download.rs` (yt-dlp),
+      pantalla de setup, UI de progreso, CI matrix, empaquetado.
 
 **Objetivo inmediato:** prototipo rústico funcional (archivo local → AssemblyAI →
 heurística → ffmpeg → clips). YouTube, LLM y UI pulida se agregan después.
