@@ -38,10 +38,35 @@ Viven junto al código, en `#[cfg(test)] mod tests`. Son la mayoría.
   - Escape de llaves (un `{` sin escapar hace que libass interprete un override).
   - `PlayResX/Y` coincide con la resolución real.
 - **`paths.rs`** — rutas por plataforma, con `Platform` como enum para probar
-  las tres en una sola máquina.
+  las tres en una sola máquina; y `slugify` para nombres de archivo seguros
+  (acentos, emojis, caracteres reservados de Windows, títulos vacíos, tope de
+  60 caracteres).
+- **`ffmpeg.rs`** — `exec` incluye el **stderr real** en el error (un filtro mal
+  armado no puede confundirse con "falló"); parseo de metadata: dimensiones,
+  duración y presencia de audio.
+- **`chatgpt.rs`** — PKCE contra el vector del RFC 7636, URL de autorización
+  (registro nuevo y reconexión), callback, claims del ID token (nonce,
+  audiencia, emisor, expiración), refresh, elección de modelo y parseo del
+  stream SSE de la Responses API. El flujo con navegador **no** se testea
+  automáticamente: requiere una cuenta real.
+- **`transcribe.rs`** — `parse_transcript` sobre un fixture real de AssemblyAI
+  (`tests/fixtures/transcript.json`), JSON roto con contexto, respuesta sin
+  palabras, campos desconocidos ignorados.
 - **`config.rs`** — `MemoryStore` permite probar el pipeline sin tocar el
   keychain real del usuario.
-- **`select.rs`** — agrupado de frases y heurística (ya existía).
+- **`select.rs`** — agrupado de frases, heurística, **generación de candidatos
+  repartidos por todo el video** (sin solaparse), muestreo parejo y corte del
+  transcript en slices para el LLM.
+- **`render.rs`** — además de la geometría: `clip_timing` (recorte de un
+  segmento que excede el video), escape de rutas para el filtergraph,
+  `build_filter_chain`, `audio_filter` y `render_args` (verifica que `-ss` vaya
+  **antes** de `-i` y que `-map 0:a?` sea opcional).
+- **`pipeline.rs`** — `job.json` con roundtrip serde (incluye candidatos),
+  etiquetas de progreso, tope de candidatos, y que un archivo inexistente falle
+  **antes** de gastar una transcripción.
+- **`app.rs`** — transiciones del flujo completo: picker → analizar → buscar
+  candidatos → destildar → renderizar solo los elegidos → volver a candidatos.
+  También que un progreso tardío no pise el estado final.
 
 ### Convenciones
 
@@ -63,6 +88,17 @@ filtros que generamos producen un archivo válido.
 - Verifican la **geometría del archivo resultante**, no solo que el comando
   salga con código 0. Un ffmpeg puede "funcionar" y producir 1080×1920
   estirado cuando queríamos crop.
+- `render_clip` completo: 1080×1920, audio presente, y un segmento de 10 s
+  sobre un video de 2 s **recortado** en vez de fallar. También un video mudo.
+- El pipeline completo con `Fixture` + video sintético de 20 s: `prepare` no
+  escribe clips, `render` genera solo lo elegido, orden del progreso, y
+  `job.json` que se parsea de vuelta.
+- Extracción de audio previa al upload: el `.m4a` tiene audio y **no** video.
+- El filtro `ass=` sobrevive a una ruta con `:`, espacios, comas, corchetes,
+  `;`, `=` y comillas (el escape necesita **tres** barras: filtro + opciones).
+- **Los subtítulos se ven**: sobre una fuente negra, el test cuenta píxeles
+  claros en el frame. Un clip puede salir 1080×1920 con exit 0 y no mostrar
+  texto si `MarginV` queda fuera de cuadro o libass no encuentra fuente.
 - El test guardia `bad_filter_produces_a_clear_failure` comprueba que un filtro
   inválido **sí** falla: si ffmpeg aceptara basura, los otros tests no
   probarían nada.
@@ -73,19 +109,24 @@ Si ffmpeg no está, los tests **se saltean con mensaje**, no fallan. La
 distinción importa: un rojo por "falta una herramienta" entrena a la gente a
 ignorar el rojo. Emiten `SKIP: ...` por stderr.
 
-Lo mismo con libass: un ffmpeg sin `ass` saltea solo ese test.
+Lo mismo con libass: un ffmpeg sin `ass` saltea los tests que queman
+subtítulos. En macOS el `ffmpeg` de Homebrew **no trae libass**; usá
+`ffmpeg-full` y apuntá la variable:
+
+```bash
+FREEREELS_FFMPEG="$(brew --prefix ffmpeg-full)/bin/ffmpeg" cargo test
+```
 
 ### Por qué los tests de red NO están todavía
 
 `transcribe.rs` y `select.rs` pegan a APIs que cuestan plata y necesitan keys
-reales. Probarlos requiere:
+reales. El **parseo ya está separado del transporte** (`parse_transcript`), así
+que la parte que puede fallar por un cambio de formato está cubierta con el
+fixture. Lo que falta es el flujo HTTP completo, y para eso haría falta:
 - claves de test (AssemblyAI y cada proveedor de LLM), o
-- un servidor HTTP local que replique las respuestas.
+- un servidor HTTP local (wiremock) que replique las respuestas.
 
-Es trabajo real y hoy no bloquea el prototipo. **Lo que sí hay que hacer
-ahora**, y es gratis: mantener el **parseo separado del transporte**. Hoy
-`transcribe.rs` mezcla las dos cosas, y por eso el parseo de respuesta no se
-puede testear.
+Hoy no bloquea el prototipo y no se paga en cada corrida.
 
 ## 3. Humo manual (checklist)
 
@@ -138,10 +179,10 @@ código dependiente de Unix.
 ## Estado actual
 
 ```
-33 tests unitarios    (lib)
- 3 tests integración  (ffmpeg real)
+156 tests unitarios    (lib)
+  9 tests integración  (ffmpeg real)
 ────────────────────────────────────
-36 total, todos en verde
+ 154 total, todos en verde
 ```
 
 ## Reglas para agregar tests

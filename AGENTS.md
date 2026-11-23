@@ -26,7 +26,7 @@ un segundo proceso, está fuera de alcance.
   quemar subtítulos, encode. Descarga el binario correcto por plataforma en el primer arranque.
 - **yt-dlp** vía el crate [`yt-dlp`](https://github.com/boul2gom/yt-dlp) — descarga desde YouTube/URLs; auto-instala yt-dlp + deps.
 - **reqwest** — cliente HTTP para AssemblyAI y las APIs de LLM.
-- **keyring** — guarda las API keys en el keychain del SO (Keychain de macOS / Credential Manager / Secret Service), nunca en texto plano.
+- **keyring** — en release guarda las API keys en el keychain del SO (Keychain de macOS / Credential Manager / Secret Service), nunca en texto plano. En debug se usa un archivo local 0600 para evitar los diálogos del llavero.
 - **tokio** — runtime async + cola de jobs en background.
 - **serde / serde_json** — config, metadatos, payloads de API.
 - **anyhow / thiserror** — manejo de errores.
@@ -44,7 +44,7 @@ un segundo proceso, está fuera de alcance.
        └──────────────────┬──────────────────────────┘
                           │ lanza job en background
        ┌──────────────────▼──────────────────────────┐
-       │  Pipeline (jobs.rs) corre sobre tokio       │
+       │  Pipeline (pipeline.rs) corre sobre tokio   │
        │  download → transcribe → select → render    │
        └──────────────────┬──────────────────────────┘
                           │
@@ -62,19 +62,21 @@ src/lib.rs            # exports de la librería
 src/model.rs          # tipos compartidos (Word, Segment, Clip, Job, Settings)
 src/paths.rs          # TODO rutas del app (data dir, tools, clips)
 src/ffmpeg.rs         # resolver+verificar el binario; doctor de capacidades
-src/config.rs         # SecretStore trait, Keychain, MemoryStore, LlmProvider
+src/config.rs         # SecretStore trait, Keychain, FileStore (dev), MemoryStore
 src/transcribe.rs     # AssemblyAI: upload + poll + timestamps por palabra
 src/select.rs         # LLM (OpenAI/Anthropic/Google/Ollama) + heurística
-src/render.rs         # matemática de crop 9:16 (puro, sin IO)
+src/render.rs         # crop 9:16 + filtros (puro) + render_clip (IO)
 src/subtitle.rs       # generador .ass por palabra (puro, sin IO)
-bin/main.rs           # UI iced: estado, Message, view, update
+src/pipeline.rs       # preparar candidatos → render de los elegidos → job.json
+src/chatgpt.rs        # Sign in with ChatGPT (OAuth/PKCE) + Responses API
+src/app.rs            # estado iced: setup, análisis, candidatos, progreso, clips
+bin/main.rs           # UI iced: view y wiring de Tasks
 tests/                # integración con ffmpeg real y fixtures
 assets/models/        # YuNet (ONNX, MIT) para el crop por cara
 examples/             # spikes, no forman parte del producto
 ```
 
-**Faltan todavía:** `jobs.rs` (cola en memoria), `download.rs` (yt-dlp),
-`face.rs` (tracking YuNet), `app.rs` (estado iced separado de la vista).
+**Faltan todavía:** `download.rs` (yt-dlp) y `face.rs` (tracking YuNet).
 
 **Decisión tomada:** el crop por detección de cara **se hace con YuNet**
 (ONNX vía `tract-onnx`, Rust puro, ~19 ms/frame, modelo de 232 KB embebido en
@@ -85,10 +87,11 @@ trabaja después; el prototipo arranca con crop centrado.
 
 1. **Entrada** → URL de YouTube (yt-dlp) o archivo local.
 2. **Transcribir** → AssemblyAI, timestamps por palabra.
-3. **Seleccionar** → el LLM elige los segmentos. **La duración la decide el
-   LLM**: no hay rango impuesto. `select::sanitize_segments` solo descarta
-   basura (rangos invertidos, tiempos fuera del video) y deduplica solapados.
-   Fallback heurístico si no hay key de LLM.
+3. **Proponer candidatos** → heurística repartida por todo el video, LLM con
+   API key, o ChatGPT (suscripción). **La duración la decide quien selecciona**:
+   `select::sanitize_segments` solo descarta basura (rangos invertidos, tiempos
+   fuera del video) y deduplica solapados. La UI muestra todos los candidatos y
+   el usuario elige cuáles renderizar.
 4. **Renderizar** → ffmpeg hace crop a 9:16 (`render.rs` + `subtitle.rs`) y
    quema subtítulos sincronizados por palabra (ASS vía libass).
 5. **Exportar** → los clips se escriben en `paths::clips_dir()`; metadatos en JSON.
@@ -96,11 +99,17 @@ trabaja después; el prototipo arranca con crop centrado.
 ## API keys (pantalla de setup)
 
 En el primer arranque la app muestra una pantalla de setup. El usuario ingresa
-sus keys y se guardan en el **keychain del SO** (`keyring`), no en disco.
+sus keys y se guardan en el almacén de secretos: **keychain del SO** en release,
+**archivo local 0600** en debug (ver más abajo).
 Proveedores soportados:
 
 - Transcripción: AssemblyAI.
-- Selección (LLM): OpenAI, Anthropic, Google (Gemini) u Ollama (local).
+- Selección: heurística local, o **ChatGPT con la suscripción del usuario**
+  ("Sign in with ChatGPT", OAuth + PKCE + loopback, flujo OSS de OpenAI). Los
+  proveedores con API key (OpenAI/Anthropic/Google/Ollama) están implementados
+  en `select.rs` pero no cableados a la UI.
+- La sesión OAuth de ChatGPT (tokens + identidad) se guarda en el mismo
+  almacén que las API keys.
 
 ⚠️ `keyring` **necesita features explícitas** (`apple-native`,
 `windows-native`, `linux-native-sync-persistent`). Sin ellas compila el store
@@ -109,12 +118,18 @@ Proveedores soportados:
 Los tests usan `config::MemoryStore` (trait `SecretStore`), nunca el keychain
 real.
 
+Las builds de **debug** guardan los secretos en `<data dir>/dev-secrets.json`
+con permisos `0600` (`config::FileStore`): el binario sin firma estable hace que
+macOS pida la contraseña del llavero en cada recompilación. Las builds de
+**release** usan siempre el keychain. `FREEREELS_SECRETS=keychain` fuerza el
+llavero en debug y `FREEREELS_SECRETS=file` fuerza el archivo en release.
+
 ## Testing
 
 Ver [`docs/TESTING.md`](docs/TESTING.md). Resumen:
 
 ```bash
-cargo test              # 33 unitarios + 3 de integración con ffmpeg
+cargo test              # 156 unitarios + 9 de integración con ffmpeg
 cargo test --lib        # solo los rápidos, sin ffmpeg
 cargo clippy --all-targets   # debe quedar limpio
 cargo fmt
@@ -165,13 +180,18 @@ Resumen:
 - [x] `paths.rs` + `ffmpeg.rs`: rutas por SO y doctor de capacidades de ffmpeg.
 - [x] `render.rs`: matemática de crop 9:16 (par/impar, clamping, centrado por X).
 - [x] `subtitle.rs`: generador `.ass` con cues por palabra.
-- [x] Tests: 33 unitarios + 3 de integración contra ffmpeg real.
+- [x] Tests: 156 unitarios + 9 de integración contra ffmpeg real.
 - [x] Spike: YuNet corre en Rust puro (~19 ms/frame).
-- [ ] Runner `render_clip`: unir `render` + `subtitle` y escribir el mp4 (PRÓXIMO PASO).
-- [ ] Runner mínimo: archivo local → transcribir → seleccionar → renderizar.
-- [ ] Verificación end-to-end con un video local.
+- [x] Runner `render_clip`: unir `render` + `subtitle` y escribir el mp4.
+- [x] Runner mínimo: archivo local → transcribir → **elegir candidatos** →
+      renderizar (`pipeline.rs` + UI con progreso y lista de clips).
+- [x] Selector de archivos nativo (`rfd`).
+- [x] Upload eficiente: ffmpeg extrae solo el audio antes de AssemblyAI.
+- [x] "Sign in with ChatGPT" (suscripción) para proponer candidatos.
+- [ ] Verificación end-to-end con un video local y key real (T10/T11 del MVP).
+- [ ] Endurecer OAuth: validar la firma del ID token contra el JWKS de OpenAI.
 - [ ] Después: `face.rs` (crop por cara con YuNet), `download.rs` (yt-dlp),
-      pantalla de setup, UI de progreso, CI matrix, empaquetado.
+      CI matrix, empaquetado.
 
 **Objetivo inmediato:** prototipo rústico funcional (archivo local → AssemblyAI →
 heurística → ffmpeg → clips). YouTube, LLM y UI pulida se agregan después.

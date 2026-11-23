@@ -1,5 +1,12 @@
 # Plan de tareas — MVP funcional
 
+> **Actualización posterior:** el flujo cambió por pedido del usuario. Ahora hay
+> selector de archivos nativo, se extrae **solo el audio** antes de subir, la
+> app propone **todos los candidatos** y el usuario elige cuáles renderizar, y
+> se puede usar la **suscripción de ChatGPT** para proponerlos (ver
+> `docs/PLAN.md` y `src/chatgpt.rs`). El resto del plan sigue siendo la
+> referencia del alcance.
+
 > Objetivo: que una persona pueda tomar un video largo y obtener 2-5 clips
 > verticales 9:16 con subtítulos quemados, sin tocar la terminal más allá de
 > un comando.
