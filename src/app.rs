@@ -3,12 +3,19 @@
 //! La UI existe desde el primer día, pero **la lógica de estado vive acá y no
 //! en los widgets**: así se puede probar sin abrir una ventana. `view` solo
 //! dibuja lo que el estado ya decidió.
+//!
+//! El flujo es: setup → elegir video → analizar → **elegir candidatos** →
+//! renderizar los elegidos → lista de clips.
 
+use crate::chatgpt::{self, Account};
 use crate::config::{self, SecretId, SecretStore};
 use crate::ffmpeg;
-use crate::model::JobStatus;
+use crate::model::{Clip, JobStatus, Segment};
 use crate::paths;
+use crate::pipeline::{self, Pipeline, Prepared, Progress, RunMetadata, Selection};
 use crate::render;
+use crate::subtitle::CaptionStyle;
+use crate::transcribe::AssemblyAi;
 use iced::Task;
 use std::path::PathBuf;
 
@@ -22,9 +29,13 @@ pub enum Screen {
     Ready,
     /// Analizando el video (probe de ffmpeg).
     Analyzing,
-    /// Video analizado: se puede generar.
+    /// Video analizado: se puede buscar candidatos.
     SourceReady,
-    /// El pipeline está corriendo.
+    /// Transcribiendo y buscando candidatos.
+    FindingCandidates,
+    /// Hay candidatos y el usuario elige cuáles renderizar.
+    Candidates,
+    /// Se están renderizando los elegidos.
     Working,
     /// Terminó y hay clips.
     Done,
@@ -44,23 +55,50 @@ pub enum FfmpegState {
     },
 }
 
+/// Un candidato propuesto, con su selección actual.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Candidate {
+    pub segment: Segment,
+    pub selected: bool,
+}
+
 /// Mensajes que disparan transiciones. Todo efecto externo (disco, red, ffmpeg)
 /// entra por acá, nunca desde `view`.
 #[derive(Debug, Clone)]
 pub enum Message {
-    /// Chequeo inicial: key en el keychain + doctor de ffmpeg.
+    /// Chequeo inicial: key, ffmpeg y sesión de ChatGPT.
     Boot,
     /// Releer si hay key guardada.
     RefreshKey,
-    KeyRefreshed(bool),
+    KeyRefreshed(Option<String>),
     KeyChanged(String),
     SaveKey,
     KeySaved(Result<(), String>),
     FfmpegChecked(Box<FfmpegState>),
     SourceChanged(String),
+    /// Abrir el explorador de archivos del SO.
+    PickSource,
+    SourcePicked(Option<String>),
     Analyze,
     SourceAnalyzed(Result<SourceInfo, String>),
+    /// Transcribir y proponer candidatos.
+    FindCandidates,
+    CandidatesReady(Result<Prepared, String>),
+    ToggleCandidate(usize),
+    SelectAllCandidates,
+    SelectNoneCandidates,
+    /// Renderizar los candidatos elegidos.
     Generate,
+    BackToCandidates,
+    /// Progreso emitido por la pipeline.
+    PipelineProgress(Progress),
+    RenderDone(Result<RunMetadata, String>),
+    SignInChatGpt,
+    SignInFinished(Result<chatgpt::Session, String>),
+    ChatGptRefreshed(Option<chatgpt::Session>),
+    ToggleUseChatGpt(bool),
+    OpenClipsFolder,
+    FolderOpened(Result<(), String>),
     Reset,
 }
 
@@ -91,6 +129,29 @@ impl SourceInfo {
     }
 }
 
+/// Key de AssemblyAI en memoria, con `Debug` redactado.
+///
+/// `State` deriva `Debug`; si la key fuera un `String`, un `{:?}` accidental la
+/// imprimiría entera. El valor solo sale por [`ApiKey::expose`].
+#[derive(Clone, PartialEq, Eq)]
+pub struct ApiKey(String);
+
+impl ApiKey {
+    fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
+    fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for ApiKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("<redactada>")
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct State {
     pub screen: Screen,
@@ -98,34 +159,77 @@ pub struct State {
     /// La key se pide en la pantalla de setup; al guardarla no se vuelve a leer.
     pub key_input: String,
     pub has_assemblyai_key: bool,
+    /// Copia en memoria de la key. Se lee del keychain una sola vez por
+    /// proceso: cada lectura puede disparar el diálogo de macOS.
+    assemblyai_key: Option<ApiKey>,
     pub source_input: String,
     pub source: Option<SourceInfo>,
     pub status: String,
     pub job_status: Option<JobStatus>,
+    /// Resultado del análisis (transcript + candidatos), para renderizar sin
+    /// volver a transcribir.
+    pub prepared: Option<Prepared>,
+    pub candidates: Vec<Candidate>,
+    /// Clips de la corrida terminada.
+    pub clips: Vec<Clip>,
+    /// Etapa actual, para la barra de progreso.
+    pub progress: Option<Progress>,
+    /// Cuenta de ChatGPT conectada (solo el label, nunca los tokens).
+    pub chatgpt: Option<Account>,
+    /// Sesión completa, para no releer el keychain en cada análisis. Puede
+    /// quedar `None` aunque `chatgpt` esté poblado si el último intento falló:
+    /// en ese caso se relee una vez más (el refresh token rota).
+    chatgpt_session: Option<chatgpt::Session>,
+    /// Si se usa ChatGPT para proponer candidatos. Opcional.
+    pub use_chatgpt: bool,
+    pub signing_in: bool,
 }
 
 impl State {
-    /// ¿Puede arrancar un job? Es la única definición; `view` la consulta en vez
-    /// de repetir la condición en cada botón.
+    /// ¿Puede renderizar? Hay candidatos elegidos y el setup está completo.
     pub fn can_generate(&self) -> bool {
-        matches!(self.screen, Screen::SourceReady | Screen::Done)
-            && self.source.is_some()
-            && self.has_assemblyai_key
-            && matches!(self.ffmpeg, FfmpegState::Ready { .. })
+        self.screen == Screen::Candidates
+            && self.prepared.is_some()
+            && self.selected_count() > 0
+            && self.setup_complete()
     }
 
-    /// Setup completo = key + ffmpeg.
+    /// ¿Puede transcribir y buscar candidatos?
+    pub fn can_find_candidates(&self) -> bool {
+        self.screen == Screen::SourceReady && self.source.is_some() && self.setup_complete()
+    }
+
+    /// Setup completo = key + ffmpeg. ChatGPT es opcional.
     pub fn setup_complete(&self) -> bool {
         self.has_assemblyai_key && matches!(self.ffmpeg, FfmpegState::Ready { .. })
     }
 
-    /// Línea de estado derivada de los requisitos. Al ser derivada no puede
-    /// quedar desactualizada cuando se resuelve el último bloqueo.
+    pub fn selected_count(&self) -> usize {
+        self.candidates
+            .iter()
+            .filter(|candidate| candidate.selected)
+            .count()
+    }
+
+    pub fn selected_segments(&self) -> Vec<Segment> {
+        self.candidates
+            .iter()
+            .filter(|candidate| candidate.selected)
+            .map(|candidate| candidate.segment.clone())
+            .collect()
+    }
+
+    /// Línea de estado derivada de los requisitos.
     pub fn readiness_line(&self) -> &'static str {
-        if self.setup_complete() {
-            "Listo. Elegí un video."
-        } else {
-            "Completá la configuración para empezar."
+        match self.screen {
+            Screen::Setup => "Completá la configuración para empezar.",
+            Screen::Ready => "Listo. Elegí un video.",
+            Screen::Analyzing => "Analizando el video…",
+            Screen::SourceReady => "Video listo. Buscá los clips candidatos.",
+            Screen::FindingCandidates => "Buscando candidatos…",
+            Screen::Candidates => "Elegí los candidatos y generá los clips.",
+            Screen::Working => "Renderizando los clips elegidos…",
+            Screen::Done => "Listo. Los clips están en la carpeta.",
         }
     }
 
@@ -145,6 +249,16 @@ impl State {
     }
 }
 
+/// Estado inicial de iced + chequeo de arranque (ffmpeg, key y ChatGPT).
+///
+/// Sin esto la app arranca en `Setup` y **nunca** dispara `Boot`: la pantalla
+/// queda en "ffmpeg sin verificar" para siempre.
+pub fn boot() -> (State, Task<Message>) {
+    let mut state = State::default();
+    let task = update(&mut state, Message::Boot);
+    (state, task)
+}
+
 /// Aplica un mensaje y devuelve el efecto a ejecutar (nada, o una `Task`).
 ///
 /// Función libre (no método) para poder testearla sin construir el
@@ -159,11 +273,19 @@ pub fn update(state: &mut State, message: Message) -> Task<Message> {
                     Message::FfmpegChecked(Box::new(state))
                 }),
                 Task::perform(read_key(), Message::KeyRefreshed),
+                Task::perform(read_chatgpt(), Message::ChatGptRefreshed),
             ])
         }
-        Message::KeyRefreshed(present) => {
-            state.has_assemblyai_key = present;
+        Message::KeyRefreshed(key) => {
+            state.has_assemblyai_key = key.is_some();
+            state.assemblyai_key = key.map(ApiKey::new);
             apply_readiness(state);
+            Task::none()
+        }
+        Message::ChatGptRefreshed(session) => {
+            state.chatgpt = session.as_ref().map(Account::from_session);
+            state.use_chatgpt = state.chatgpt.is_some();
+            state.chatgpt_session = session;
             Task::none()
         }
         Message::KeyChanged(value) => {
@@ -172,6 +294,12 @@ pub fn update(state: &mut State, message: Message) -> Task<Message> {
         }
         Message::SaveKey => {
             let value = state.key_input.clone();
+            // Guardamos también en memoria: el próximo análisis no necesita
+            // volver a pedirle la key al keychain.
+            let trimmed = value.trim();
+            if !trimmed.is_empty() {
+                state.assemblyai_key = Some(ApiKey::new(trimmed));
+            }
             Task::perform(save_key_async(value), Message::KeySaved)
         }
         Message::KeySaved(result) => {
@@ -195,20 +323,43 @@ pub fn update(state: &mut State, message: Message) -> Task<Message> {
             Task::none()
         }
         Message::SourceChanged(value) => {
+            reset_analysis(state);
             state.source_input = value;
-            // Elegir otro video invalida el análisis anterior.
             state.source = None;
-            if state.screen == Screen::SourceReady {
-                state.screen = Screen::Ready;
-            }
             Task::none()
         }
+        Message::PickSource => Task::perform(pick_source_file(), Message::SourcePicked),
+        Message::SourcePicked(Some(path)) => {
+            reset_analysis(state);
+            state.source = None;
+            state.source_input = path;
+            if matches!(
+                state.screen,
+                Screen::SourceReady | Screen::Candidates | Screen::Done
+            ) {
+                state.screen = Screen::Ready;
+            }
+            state.status = "Video elegido. Tocá Analizar.".to_string();
+            Task::none()
+        }
+        Message::SourcePicked(None) => Task::none(),
         Message::Analyze => {
+            if !state.setup_complete() {
+                state.status = "Todavía falta configuración.".to_string();
+                return Task::none();
+            }
+            if matches!(
+                state.screen,
+                Screen::Analyzing | Screen::FindingCandidates | Screen::Working
+            ) {
+                return Task::none();
+            }
             let path = state.source_input.trim().to_string();
             if path.is_empty() {
                 state.status = "Elegí un archivo primero.".to_string();
                 return Task::none();
             }
+            reset_analysis(state);
             state.screen = Screen::Analyzing;
             state.status = "Analizando video…".to_string();
             Task::perform(analyze_source(PathBuf::from(path)), Message::SourceAnalyzed)
@@ -216,7 +367,10 @@ pub fn update(state: &mut State, message: Message) -> Task<Message> {
         Message::SourceAnalyzed(result) => {
             match result {
                 Ok(info) => {
-                    state.status = format!("Video listo. {}", info.crop_summary());
+                    state.status = format!(
+                        "Video listo. {} — buscá los candidatos.",
+                        info.crop_summary()
+                    );
                     state.source = Some(info);
                     state.screen = Screen::SourceReady;
                 }
@@ -228,23 +382,246 @@ pub fn update(state: &mut State, message: Message) -> Task<Message> {
             }
             Task::none()
         }
-        Message::Generate => {
-            if !state.can_generate() {
-                state.status = "Todavía falta configuración.".to_string();
+        Message::FindCandidates => {
+            if !state.can_find_candidates() {
+                state.status = "Todavía falta configuración o elegir un video.".to_string();
                 return Task::none();
             }
-            // El motor de render llega en la próxima tarea. No simulamos clips:
-            // es preferible decir la verdad que mostrar progreso falso.
+            let Some(source) = state.source.clone() else {
+                state.status = "Elegí un video primero.".to_string();
+                return Task::none();
+            };
+            let FfmpegState::Ready { path } = &state.ffmpeg else {
+                state.status = "ffmpeg no está listo.".to_string();
+                return Task::none();
+            };
+            let ffmpeg = PathBuf::from(path);
+            let use_chatgpt = state.use_chatgpt && state.chatgpt.is_some();
+
+            state.screen = Screen::FindingCandidates;
+            state.progress = Some(Progress::Transcribing);
+            state.job_status = Some(JobStatus::Transcribing);
+            state.status = Progress::Transcribing.label();
+            reset_candidates(state);
+
+            let (sender, receiver) = iced::futures::channel::mpsc::unbounded();
+            Task::batch([
+                Task::perform(
+                    run_prepare(
+                        source.path,
+                        ffmpeg,
+                        use_chatgpt,
+                        state
+                            .assemblyai_key
+                            .as_ref()
+                            .map(|key| key.expose().to_string()),
+                        state.chatgpt_session.clone(),
+                        sender,
+                    ),
+                    Message::CandidatesReady,
+                ),
+                Task::stream(receiver).map(Message::PipelineProgress),
+            ])
+        }
+        Message::CandidatesReady(result) => {
+            match result {
+                Ok(prepared) => {
+                    let total = prepared.candidates.len();
+                    let refreshed_session = prepared.session.clone();
+                    let model_note = prepared
+                        .model
+                        .as_deref()
+                        .map(|model| format!(" con {model}"))
+                        .unwrap_or_default();
+                    state.candidates = prepared
+                        .candidates
+                        .iter()
+                        .map(|segment| Candidate {
+                            segment: segment.clone(),
+                            selected: true,
+                        })
+                        .collect();
+                    state.prepared = Some(prepared);
+                    // La sesión pudo refrescarse: guardamos la copia nueva
+                    // para el próximo análisis sin tocar el keychain.
+                    if let Some(session) = refreshed_session {
+                        state.chatgpt_session = Some(session);
+                    }
+                    state.progress = None;
+                    state.job_status = None;
+                    state.screen = Screen::Candidates;
+                    state.status = format!(
+                        "{total} candidato(s){model_note}. Destildá los que no quieras y generá los clips."
+                    );
+                }
+                Err(err) => {
+                    // Volvemos a SourceReady: no hace falta reanalizar el video.
+                    // Si el intento usó ChatGPT, descartamos la copia en memoria:
+                    // el refresh token pudo haber rotado y quedar viejo.
+                    if state.use_chatgpt {
+                        state.chatgpt_session = None;
+                    }
+                    state.progress = None;
+                    state.job_status = Some(JobStatus::Failed(err.clone()));
+                    state.screen = Screen::SourceReady;
+                    state.status = format!("❌ {err}");
+                }
+            }
+            Task::none()
+        }
+        Message::PipelineProgress(progress) => {
+            // Un progreso tardío no debe pisar el estado final.
+            if !matches!(state.screen, Screen::FindingCandidates | Screen::Working) {
+                return Task::none();
+            }
+            state.progress = Some(progress);
+            state.status = progress.label();
+            state.job_status = Some(job_status_for(progress));
+            Task::none()
+        }
+        Message::ToggleCandidate(index) => {
+            if let Some(candidate) = state.candidates.get_mut(index) {
+                candidate.selected = !candidate.selected;
+                state.status = selection_status(state);
+            }
+            Task::none()
+        }
+        Message::SelectAllCandidates => {
+            for candidate in &mut state.candidates {
+                candidate.selected = true;
+            }
+            state.status = selection_status(state);
+            Task::none()
+        }
+        Message::SelectNoneCandidates => {
+            for candidate in &mut state.candidates {
+                candidate.selected = false;
+            }
+            state.status = selection_status(state);
+            Task::none()
+        }
+        Message::Generate => {
+            if !state.can_generate() {
+                state.status = "Elegí al menos un candidato para generar.".to_string();
+                return Task::none();
+            }
+            let Some(prepared) = state.prepared.clone() else {
+                state.status = "Volvé a buscar candidatos.".to_string();
+                return Task::none();
+            };
+            let Some(source) = state.source.clone() else {
+                state.status = "Elegí un video primero.".to_string();
+                return Task::none();
+            };
+            let FfmpegState::Ready { path } = &state.ffmpeg else {
+                state.status = "ffmpeg no está listo.".to_string();
+                return Task::none();
+            };
+            let ffmpeg = PathBuf::from(path);
+            let chosen = state.selected_segments();
+            if chosen.is_empty() {
+                state.status = "Elegí al menos un candidato para generar.".to_string();
+                return Task::none();
+            }
+
             state.screen = Screen::Working;
-            state.job_status = Some(JobStatus::Queued);
+            state.progress = Some(Progress::Rendering {
+                done: 0,
+                total: chosen.len(),
+            });
+            state.job_status = Some(JobStatus::Rendering);
+            state.status = format!("Renderizando {} clip(s)…", chosen.len());
+            state.clips.clear();
+
+            let (sender, receiver) = iced::futures::channel::mpsc::unbounded();
+            Task::batch([
+                Task::perform(
+                    run_render(source.path, ffmpeg, prepared, chosen, sender),
+                    Message::RenderDone,
+                ),
+                Task::stream(receiver).map(Message::PipelineProgress),
+            ])
+        }
+        Message::RenderDone(result) => {
+            match result {
+                Ok(metadata) => {
+                    state.clips = metadata.clips;
+                    state.progress = Some(Progress::Finished {
+                        clips: state.clips.len(),
+                    });
+                    state.job_status = Some(JobStatus::Completed);
+                    state.status = format!("✅ {} clip(s) en {}", state.clips.len(), output_dir());
+                    state.screen = Screen::Done;
+                }
+                Err(err) => {
+                    // El transcript ya está pago: volvemos a la lista de
+                    // candidatos para reintentar sin transcribir de nuevo.
+                    state.progress = None;
+                    state.job_status = Some(JobStatus::Failed(err.clone()));
+                    state.screen = Screen::Candidates;
+                    state.status = format!("❌ {err}");
+                }
+            }
+            Task::none()
+        }
+        Message::BackToCandidates => {
+            if state.prepared.is_some() {
+                state.progress = None;
+                state.screen = Screen::Candidates;
+                state.status = selection_status(state);
+            }
+            Task::none()
+        }
+        Message::SignInChatGpt => {
+            if state.signing_in {
+                return Task::none();
+            }
+            state.signing_in = true;
             state.status =
-                "Motor de render pendiente (próxima tarea): ya está todo lo demás.".to_string();
+                "Esperando la autorización en el navegador… completá el login y volvé.".to_string();
+            Task::perform(sign_in_chatgpt(), Message::SignInFinished)
+        }
+        Message::SignInFinished(result) => {
+            state.signing_in = false;
+            match result {
+                Ok(session) => {
+                    let account = Account::from_session(&session);
+                    state.status = format!("✅ ChatGPT conectado como {}.", account.label);
+                    state.chatgpt = Some(account);
+                    state.chatgpt_session = Some(session);
+                    state.use_chatgpt = true;
+                }
+                Err(err) => {
+                    state.status = format!("❌ No se pudo conectar con ChatGPT: {err}");
+                }
+            }
+            Task::none()
+        }
+        Message::ToggleUseChatGpt(enabled) => {
+            if state.chatgpt.is_some() {
+                state.use_chatgpt = enabled;
+            }
+            Task::none()
+        }
+        Message::OpenClipsFolder => {
+            let dir = paths::clips_dir();
+            state.status = format!("Abriendo {}…", dir.display());
+            Task::perform(open_dir(dir), Message::FolderOpened)
+        }
+        Message::FolderOpened(result) => {
+            state.status = match result {
+                Ok(()) => format!("Carpeta abierta: {}", output_dir()),
+                Err(err) => format!("No se pudo abrir la carpeta: {err}"),
+            };
             Task::none()
         }
         Message::Reset => {
+            reset_analysis(state);
             state.source = None;
             state.source_input.clear();
             state.job_status = None;
+            state.progress = None;
+            state.clips.clear();
             state.status.clear();
             apply_readiness(state);
             Task::none()
@@ -252,11 +629,45 @@ pub fn update(state: &mut State, message: Message) -> Task<Message> {
     }
 }
 
+/// Borra todo lo que depende de la fuente elegida.
+fn reset_analysis(state: &mut State) {
+    state.prepared = None;
+    reset_candidates(state);
+    state.clips.clear();
+    if matches!(
+        state.screen,
+        Screen::SourceReady | Screen::Candidates | Screen::Working | Screen::Done
+    ) {
+        state.screen = Screen::Ready;
+    }
+}
+
+fn reset_candidates(state: &mut State) {
+    state.candidates.clear();
+    state.progress = None;
+}
+
+fn selection_status(state: &State) -> String {
+    format!(
+        "{} de {} candidatos seleccionados.",
+        state.selected_count(),
+        state.candidates.len()
+    )
+}
+
 /// Recalcula pantalla y mensaje según los requisitos. Un solo lugar decide
 /// "¿puedo trabajar?", así no hay dos verdades que se desincronicen.
 fn apply_readiness(state: &mut State) {
-    // El mensaje de "qué falta" es derivado (`readiness_line`), así que acá solo
-    // se mueve la pantalla. Un solo lugar decide, no dos que se contradicen.
+    if matches!(
+        state.screen,
+        Screen::SourceReady
+            | Screen::FindingCandidates
+            | Screen::Candidates
+            | Screen::Working
+            | Screen::Done
+    ) {
+        return;
+    }
     state.screen = if state.setup_complete() {
         Screen::Ready
     } else {
@@ -264,11 +675,28 @@ fn apply_readiness(state: &mut State) {
     };
 }
 
-/// Lee si hay key guardada. El keychain es bloqueante: va a un hilo aparte.
-pub async fn read_key() -> bool {
-    tokio::task::spawn_blocking(|| config::get_assemblyai_key().ok().flatten().is_some())
+/// Lee la key guardada. El keychain es bloqueante: va a un hilo aparte.
+///
+/// Devuelve el valor para que la UI lo conserve en memoria y no tenga que
+/// volver a leerlo (cada lectura puede pedir la contraseña del llavero).
+pub async fn read_key() -> Option<String> {
+    tokio::task::spawn_blocking(|| config::get_assemblyai_key().ok().flatten())
         .await
-        .unwrap_or(false)
+        .ok()
+        .flatten()
+}
+
+/// Lee la sesión de ChatGPT guardada (sin exponer tokens a la UI).
+pub async fn read_chatgpt() -> Option<chatgpt::Session> {
+    tokio::task::spawn_blocking(chatgpt::load_session)
+        .await
+        .ok()
+        .flatten()
+}
+
+/// Corre el flujo de "Sign in with ChatGPT".
+pub async fn sign_in_chatgpt() -> Result<chatgpt::Session, String> {
+    chatgpt::sign_in().await.map_err(|err| format!("{err:#}"))
 }
 
 /// Guarda la key en el keychain real, desde un hilo de bloqueo.
@@ -311,6 +739,15 @@ pub async fn analyze_source(path: PathBuf) -> Result<SourceInfo, String> {
     .map_err(|err| format!("el análisis se cortó: {err}"))?
 }
 
+/// Abre el explorador de archivos nativo del SO.
+pub async fn pick_source_file() -> Option<String> {
+    rfd::AsyncFileDialog::new()
+        .add_filter("Video", &["mp4", "mov", "mkv", "webm", "m4v", "avi"])
+        .pick_file()
+        .await
+        .map(|file| file.path().display().to_string())
+}
+
 /// Chequeo de ffmpeg en background.
 pub async fn check_ffmpeg() -> FfmpegState {
     tokio::task::spawn_blocking(|| {
@@ -339,9 +776,133 @@ pub fn output_dir() -> String {
     paths::clips_dir().display().to_string()
 }
 
+/// Etapa de la pipeline → estado del job (el que muestra la UI).
+fn job_status_for(progress: Progress) -> JobStatus {
+    match progress {
+        Progress::Transcribing => JobStatus::Transcribing,
+        Progress::Selecting => JobStatus::Selecting,
+        Progress::Rendering { .. } => JobStatus::Rendering,
+        Progress::Finished { .. } => JobStatus::Completed,
+    }
+}
+
+/// Progreso de 0 a 1 para la barra.
+pub fn progress_fraction(progress: Option<Progress>) -> f32 {
+    match progress {
+        None => 0.0,
+        Some(Progress::Transcribing) => 0.05,
+        Some(Progress::Selecting) => 0.15,
+        Some(Progress::Rendering { done, total }) => {
+            if total == 0 {
+                0.2
+            } else {
+                let fraction = (done as f32 / total as f32).clamp(0.0, 1.0);
+                0.2 + 0.8 * fraction
+            }
+        }
+        Some(Progress::Finished { .. }) => 1.0,
+    }
+}
+
+fn unix_now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0)
+}
+
+/// Fase 1: transcribe y propone candidatos con la selección configurada.
+pub async fn run_prepare(
+    source: PathBuf,
+    ffmpeg: PathBuf,
+    use_chatgpt: bool,
+    key: Option<String>,
+    session: Option<chatgpt::Session>,
+    progress: iced::futures::channel::mpsc::UnboundedSender<Progress>,
+) -> Result<Prepared, String> {
+    let key = key.ok_or_else(|| "falta la key de AssemblyAI".to_string())?;
+
+    let transcriber = AssemblyAi::new(key, ffmpeg.clone());
+    let mut pipeline = Pipeline::new(Box::new(transcriber), ffmpeg);
+
+    if use_chatgpt {
+        let session = session.ok_or_else(|| "conectá tu cuenta de ChatGPT primero".to_string())?;
+        pipeline.selection = Selection::ChatGpt { session };
+    }
+
+    pipeline
+        .prepare(&source, move |step| {
+            // Si la UI se cerró, el canal está cortado: no es un error del job.
+            let _ = progress.unbounded_send(step);
+        })
+        .await
+        .map_err(|err| format!("{err:#}"))
+}
+
+/// Fase 2: renderiza los candidatos elegidos en una carpeta nueva.
+pub async fn run_render(
+    source: PathBuf,
+    ffmpeg: PathBuf,
+    prepared: Prepared,
+    chosen: Vec<Segment>,
+    progress: iced::futures::channel::mpsc::UnboundedSender<Progress>,
+) -> Result<RunMetadata, String> {
+    let out_dir = paths::run_dir(unix_now_secs());
+    let selector = prepared.selector.clone();
+    pipeline::render_selected(
+        &ffmpeg,
+        &CaptionStyle::default(),
+        &source,
+        &out_dir,
+        &prepared,
+        &chosen,
+        selector,
+        move |step| {
+            let _ = progress.unbounded_send(step);
+        },
+    )
+    .await
+    // `{:#}` incluye la cadena de contextos de anyhow, que es lo que necesita
+    // ver el usuario.
+    .map_err(|err| format!("{err:#}"))
+}
+
+/// Abre una carpeta en el explorador del SO.
+pub async fn open_dir(dir: PathBuf) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        let status = std::process::Command::new(open_command())
+            .arg(&dir)
+            .status()
+            .map_err(|err| format!("no se pudo ejecutar {}: {err}", open_command()))?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(format!("el abridor terminó con {status}"))
+        }
+    })
+    .await
+    .map_err(|err| format!("la operación se cortó: {err}"))?
+}
+
+#[cfg(target_os = "macos")]
+fn open_command() -> &'static str {
+    "open"
+}
+
+#[cfg(target_os = "windows")]
+fn open_command() -> &'static str {
+    "explorer"
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn open_command() -> &'static str {
+    "xdg-open"
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::Word;
 
     /// Ejecuta una transición descartando la `Task`: los tests verifican el
     /// estado, no los efectos externos (esos se prueban aparte).
@@ -356,7 +917,24 @@ mod tests {
                 path: "/usr/bin/ffmpeg".into(),
             },
             has_assemblyai_key: true,
+            assemblyai_key: Some(ApiKey::new("sk-test")),
             ..State::default()
+        }
+    }
+
+    /// Sesión ficticia para los tests: nunca toca el keychain.
+    fn chatgpt_session() -> chatgpt::Session {
+        chatgpt::Session {
+            email: Some("ana@example.com".into()),
+            subject: "sub-1".into(),
+            client_id: "client-1".into(),
+            ext_agent_host_id: "urn:uuid:host".into(),
+            id_token: "id".into(),
+            access_token: "access".into(),
+            refresh_token: "refresh".into(),
+            token_type: "Bearer".into(),
+            expires_at_unix: 9_999_999_999,
+            scopes: vec!["openid".into()],
         }
     }
 
@@ -370,21 +948,89 @@ mod tests {
         }
     }
 
+    fn segment(start: u64, end: u64, title: &str) -> Segment {
+        Segment {
+            start_ms: start,
+            end_ms: end,
+            title: title.into(),
+            reason: "test".into(),
+        }
+    }
+
+    fn prepared() -> Prepared {
+        Prepared {
+            source_duration_secs: 600.0,
+            transcript: vec![Word {
+                text: "hola".into(),
+                start_ms: 0,
+                end_ms: 500,
+            }],
+            candidates: vec![segment(0, 30_000, "Uno"), segment(40_000, 70_000, "Dos")],
+            selector: "heuristic".into(),
+            model: None,
+            session: None,
+        }
+    }
+
+    fn state_with_candidates() -> State {
+        let mut state = ready_state();
+        state.source = Some(source_info());
+        state.screen = Screen::Candidates;
+        state.prepared = Some(prepared());
+        state.candidates = prepared()
+            .candidates
+            .into_iter()
+            .map(|segment| Candidate {
+                segment,
+                selected: true,
+            })
+            .collect();
+        state
+    }
+
+    fn run_metadata() -> RunMetadata {
+        RunMetadata {
+            schema_version: crate::pipeline::METADATA_SCHEMA,
+            source: "/tmp/video.mp4".into(),
+            created_at_unix: 1_760_000_000,
+            selector: "heuristic".into(),
+            model: None,
+            source_duration_secs: 600.0,
+            candidates: prepared().candidates,
+            clips: vec![Clip {
+                path: "/tmp/clips/run-1/01-uno.mp4".into(),
+                start_ms: 0,
+                end_ms: 30_000,
+                title: "Uno".into(),
+                duration_secs: 30.0,
+            }],
+            transcript: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn boot_starts_the_initial_checks() {
+        // Regresión: sin `boot`, la UI quedaba en "ffmpeg sin verificar".
+        let (state, _task) = boot();
+        assert_eq!(state.ffmpeg, FfmpegState::Checking);
+        assert_eq!(state.screen, Screen::Setup);
+    }
+
     #[test]
     fn fresh_state_is_setup_and_blocked() {
         let state = State::default();
         assert_eq!(state.screen, Screen::Setup);
         assert!(!state.setup_complete());
         assert!(!state.can_generate());
-        // Arranca con dos bloqueos: key y ffmpeg.
+        assert!(!state.can_find_candidates());
         assert_eq!(state.blockers().len(), 2);
     }
 
     #[test]
-    fn a_ready_state_cannot_generate_without_a_source() {
+    fn a_ready_state_cannot_find_candidates_without_a_source() {
         let state = ready_state();
         assert!(state.setup_complete());
-        assert!(!state.can_generate(), "falta elegir video");
+        assert!(!state.can_find_candidates(), "falta elegir video");
     }
 
     #[test]
@@ -396,7 +1042,7 @@ mod tests {
 
         send(&mut state, Message::SourceAnalyzed(Ok(source_info())));
         assert_eq!(state.screen, Screen::SourceReady);
-        assert!(state.can_generate());
+        assert!(state.can_find_candidates());
         assert!(state.status.contains("1920×1080"));
     }
 
@@ -422,15 +1068,34 @@ mod tests {
     }
 
     #[test]
-    fn changing_source_invalidates_previous_analysis() {
-        let mut state = ready_state();
-        send(&mut state, Message::SourceChanged("/a.mp4".into()));
-        send(&mut state, Message::SourceAnalyzed(Ok(source_info())));
-        assert_eq!(state.screen, Screen::SourceReady);
-
+    fn changing_source_invalidates_analysis_and_candidates() {
+        let mut state = state_with_candidates();
         send(&mut state, Message::SourceChanged("/b.mp4".into()));
         assert!(state.source.is_none());
+        assert!(state.prepared.is_none());
+        assert!(state.candidates.is_empty());
         assert_eq!(state.screen, Screen::Ready);
+    }
+
+    #[test]
+    fn picking_a_file_fills_the_path_without_analyzing() {
+        let mut state = ready_state();
+        send(
+            &mut state,
+            Message::SourcePicked(Some("/tmp/podcast.mp4".into())),
+        );
+        assert_eq!(state.source_input, "/tmp/podcast.mp4");
+        assert!(state.source.is_none());
+        assert_eq!(state.screen, Screen::Ready);
+        assert!(state.status.contains("Analizar"));
+    }
+
+    #[test]
+    fn cancelling_the_picker_changes_nothing() {
+        let mut state = ready_state();
+        state.source_input = "/ya/estaba.mp4".into();
+        send(&mut state, Message::SourcePicked(None));
+        assert_eq!(state.source_input, "/ya/estaba.mp4");
     }
 
     #[test]
@@ -444,14 +1109,11 @@ mod tests {
         );
         assert_eq!(state.screen, Screen::Setup);
         assert!(!state.setup_complete());
-        let blockers = state.blockers();
-        assert!(blockers.iter().any(|b| b.contains("libass")));
+        assert!(state.blockers().iter().any(|b| b.contains("libass")));
     }
 
     #[test]
     fn boot_is_effectful_and_ready_arrives_with_the_results() {
-        // Boot no resuelve nada por sí solo: dispara los chequeos y deja la app
-        // en "verificando". La pantalla Ready llega cuando llegan los efectos.
         let mut state = State {
             has_assemblyai_key: true,
             ffmpeg: FfmpegState::Ready {
@@ -463,7 +1125,7 @@ mod tests {
         assert_eq!(state.ffmpeg, FfmpegState::Checking);
         assert_eq!(state.screen, Screen::Setup);
 
-        send(&mut state, Message::KeyRefreshed(true));
+        send(&mut state, Message::KeyRefreshed(Some("sk-test".into())));
         send(
             &mut state,
             Message::FfmpegChecked(Box::new(FfmpegState::Ready {
@@ -471,13 +1133,13 @@ mod tests {
             })),
         );
         assert_eq!(state.screen, Screen::Ready);
-        assert!(state.readiness_line().contains("Listo"));
+        assert!(state.readiness_line().contains("Elegí un video"));
     }
 
     #[test]
     fn readiness_needs_both_key_and_ffmpeg() {
         let mut state = State::default();
-        send(&mut state, Message::KeyRefreshed(true));
+        send(&mut state, Message::KeyRefreshed(Some("sk-test".into())));
         assert_eq!(state.screen, Screen::Setup, "falta ffmpeg");
 
         send(
@@ -508,23 +1170,249 @@ mod tests {
         send(&mut state, message);
 
         assert!(state.has_assemblyai_key);
-        assert!(
-            state.key_input.is_empty(),
-            "no dejamos la key en memoria de UI"
-        );
+        assert!(state.key_input.is_empty());
         assert_eq!(
             store.get(SecretId::AssemblyAi).unwrap().as_deref(),
-            Some("sk-123"),
-            "se guarda sin espacios"
+            Some("sk-123")
         );
     }
 
     #[test]
-    fn generate_without_prerequisites_is_rejected() {
+    fn find_candidates_is_rejected_without_prerequisites() {
         let mut state = State::default();
-        send(&mut state, Message::Generate);
+        send(&mut state, Message::FindCandidates);
         assert_eq!(state.screen, Screen::Setup);
         assert!(state.status.contains("falta configuración"));
+    }
+
+    #[test]
+    fn candidates_ready_selects_every_candidate_and_shows_the_screen() {
+        let mut state = ready_state();
+        state.screen = Screen::FindingCandidates;
+        send(&mut state, Message::CandidatesReady(Ok(prepared())));
+
+        assert_eq!(state.screen, Screen::Candidates);
+        assert_eq!(state.candidates.len(), 2);
+        assert_eq!(state.selected_count(), 2, "arrancan todos elegidos");
+        assert!(state.can_generate());
+        assert!(state.status.contains("2 candidato"));
+    }
+
+    #[test]
+    fn candidates_status_mentions_the_chatgpt_model() {
+        let mut state = ready_state();
+        state.screen = Screen::FindingCandidates;
+        let mut prepared = prepared();
+        prepared.model = Some("gpt-6.2-sol".into());
+        send(&mut state, Message::CandidatesReady(Ok(prepared)));
+        assert!(state.status.contains("gpt-6.2-sol"), "{}", state.status);
+        assert_eq!(
+            state.prepared.as_ref().unwrap().model.as_deref(),
+            Some("gpt-6.2-sol")
+        );
+    }
+
+    #[test]
+    fn candidates_error_returns_to_source_ready() {
+        let mut state = ready_state();
+        state.source = Some(source_info());
+        state.screen = Screen::FindingCandidates;
+        send(
+            &mut state,
+            Message::CandidatesReady(Err("ChatGPT sin cuota".into())),
+        );
+        assert_eq!(state.screen, Screen::SourceReady);
+        assert!(state.status.contains("ChatGPT"));
+        assert!(state.prepared.is_none());
+    }
+
+    #[test]
+    fn toggling_candidates_updates_the_selection() {
+        let mut state = state_with_candidates();
+        send(&mut state, Message::ToggleCandidate(0));
+        assert_eq!(state.selected_count(), 1);
+        assert!(state.status.contains("1 de 2"));
+        send(&mut state, Message::ToggleCandidate(1));
+        assert_eq!(state.selected_count(), 0);
+        assert!(!state.can_generate(), "sin selección no se puede generar");
+    }
+
+    #[test]
+    fn select_all_and_none_are_idempotent() {
+        let mut state = state_with_candidates();
+        send(&mut state, Message::SelectNoneCandidates);
+        assert_eq!(state.selected_count(), 0);
+        send(&mut state, Message::SelectNoneCandidates);
+        assert_eq!(state.selected_count(), 0);
+        send(&mut state, Message::SelectAllCandidates);
+        assert_eq!(state.selected_count(), 2);
+    }
+
+    #[test]
+    fn generate_only_renders_the_selected_candidates() {
+        let mut state = state_with_candidates();
+        send(&mut state, Message::ToggleCandidate(1));
+        send(&mut state, Message::Generate);
+
+        assert_eq!(state.screen, Screen::Working);
+        assert_eq!(
+            state.progress,
+            Some(Progress::Rendering { done: 0, total: 1 }),
+            "solo el candidato que quedó tildado"
+        );
+    }
+
+    #[test]
+    fn generate_without_selection_is_rejected() {
+        let mut state = state_with_candidates();
+        send(&mut state, Message::SelectNoneCandidates);
+        send(&mut state, Message::Generate);
+        assert_eq!(state.screen, Screen::Candidates);
+        assert!(state.status.contains("al menos un candidato"));
+    }
+
+    #[test]
+    fn render_success_moves_to_done_with_the_clips() {
+        let mut state = state_with_candidates();
+        send(&mut state, Message::RenderDone(Ok(run_metadata())));
+
+        assert_eq!(state.screen, Screen::Done);
+        assert_eq!(state.clips.len(), 1);
+        assert_eq!(state.clips[0].title, "Uno");
+        assert_eq!(state.job_status, Some(JobStatus::Completed));
+        assert!(state.status.contains("1 clip"));
+    }
+
+    #[test]
+    fn render_failure_returns_to_the_candidate_list() {
+        let mut state = state_with_candidates();
+        state.screen = Screen::Working;
+        send(&mut state, Message::RenderDone(Err("ffmpeg falló".into())));
+        assert_eq!(state.screen, Screen::Candidates);
+        assert!(state.status.contains("ffmpeg"));
+        assert!(
+            state.prepared.is_some(),
+            "se puede reintentar sin transcribir"
+        );
+        assert!(matches!(state.job_status, Some(JobStatus::Failed(_))));
+    }
+
+    #[test]
+    fn back_to_candidates_keeps_the_transcript() {
+        let mut state = state_with_candidates();
+        state.screen = Screen::Done;
+        send(&mut state, Message::BackToCandidates);
+        assert_eq!(state.screen, Screen::Candidates);
+        assert!(state.prepared.is_some());
+    }
+
+    #[test]
+    fn late_progress_does_not_overwrite_a_finished_run() {
+        let mut state = state_with_candidates();
+        send(&mut state, Message::RenderDone(Ok(run_metadata())));
+        send(
+            &mut state,
+            Message::PipelineProgress(Progress::Rendering { done: 1, total: 1 }),
+        );
+        assert_eq!(state.screen, Screen::Done);
+        assert!(state.status.contains("1 clip"));
+    }
+
+    #[test]
+    fn progress_fraction_is_monotonic_across_steps() {
+        assert_eq!(progress_fraction(None), 0.0);
+        assert!(progress_fraction(Some(Progress::Transcribing)) > 0.0);
+        assert!(
+            progress_fraction(Some(Progress::Selecting))
+                > progress_fraction(Some(Progress::Transcribing))
+        );
+        let half = progress_fraction(Some(Progress::Rendering { done: 1, total: 2 }));
+        assert!((half - 0.6).abs() < 1e-6, "{half}");
+        assert_eq!(
+            progress_fraction(Some(Progress::Rendering { done: 5, total: 5 })),
+            1.0
+        );
+        assert_eq!(
+            progress_fraction(Some(Progress::Finished { clips: 3 })),
+            1.0
+        );
+    }
+
+    #[test]
+    fn progress_messages_drive_status_and_job_status() {
+        let mut state = state_with_candidates();
+        state.screen = Screen::Working;
+        send(
+            &mut state,
+            Message::PipelineProgress(Progress::Rendering { done: 2, total: 3 }),
+        );
+        assert_eq!(state.job_status, Some(JobStatus::Rendering));
+        assert_eq!(state.status, "Renderizando clip 2 de 3…");
+    }
+
+    #[test]
+    fn api_key_debug_never_prints_the_secret() {
+        let key = ApiKey::new("sk-super-secreta");
+        let printed = format!("{key:?}");
+        assert!(!printed.contains("sk-super"), "filtró la key: {printed}");
+        assert_eq!(key.expose(), "sk-super-secreta");
+    }
+
+    #[test]
+    fn chatgpt_refresh_sets_the_account_and_enables_its_use() {
+        let mut state = ready_state();
+        send(
+            &mut state,
+            Message::ChatGptRefreshed(Some(chatgpt_session())),
+        );
+        assert!(state.chatgpt.is_some());
+        assert!(state.use_chatgpt);
+        assert!(state.chatgpt_session.is_some());
+
+        send(&mut state, Message::ToggleUseChatGpt(false));
+        assert!(!state.use_chatgpt);
+
+        send(&mut state, Message::ChatGptRefreshed(None));
+        assert!(state.chatgpt.is_none());
+        assert!(!state.use_chatgpt);
+        assert!(state.chatgpt_session.is_none());
+    }
+
+    #[test]
+    fn chatgpt_sign_in_success_and_failure_are_reported() {
+        let mut state = ready_state();
+        send(&mut state, Message::SignInChatGpt);
+        assert!(state.signing_in);
+
+        send(&mut state, Message::SignInFinished(Ok(chatgpt_session())));
+        assert!(!state.signing_in);
+        assert!(state.chatgpt.is_some());
+        assert!(state.chatgpt_session.is_some());
+        assert!(state.status.contains("ana@example.com"));
+
+        send(&mut state, Message::SignInFinished(Err("cancelado".into())));
+        assert!(state.status.contains("cancelado"));
+    }
+
+    #[test]
+    fn chatgpt_is_optional_for_the_setup() {
+        let state = ready_state();
+        assert!(state.setup_complete());
+        assert!(state.chatgpt.is_none());
+        assert!(!state.can_generate());
+    }
+
+    #[test]
+    fn folder_open_result_is_reported_in_the_status_line() {
+        let mut state = ready_state();
+        send(&mut state, Message::FolderOpened(Ok(())));
+        assert!(state.status.contains("Carpeta abierta"));
+
+        send(
+            &mut state,
+            Message::FolderOpened(Err("no hay explorador".into())),
+        );
+        assert!(state.status.contains("no hay explorador"));
     }
 
     #[test]

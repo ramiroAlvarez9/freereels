@@ -20,8 +20,11 @@ pub struct CaptionStyle {
     /// Poner el texto en arcos (no centrado) evita tapar una cara que no está
     /// centrada, y es lo que hacen los clips de referencia.
     pub alignment: CaptionAlignment,
-    /// Altura del texto, como fracción del alto del video (0 = arriba).
-    pub margin_v: f64,
+    /// Distancia al borde inferior en píxeles del lienzo de entrega
+    /// (1080×1920), no una fracción. Un valor absoluto es lo que espera el
+    /// campo `MarginV` de ASS y evita el bug de multiplicarlo por la altura:
+    /// `260 * 1920 = 499200` deja el texto fuera de cuadro.
+    pub margin_v: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,7 +52,7 @@ impl Default for CaptionStyle {
             font: None,
             font_size: 64,
             alignment: CaptionAlignment::Bottom,
-            margin_v: 260.0,
+            margin_v: 260,
         }
     }
 }
@@ -148,7 +151,8 @@ fn escape_ass(text: &str) -> String {
 /// escala en base a esto, y si no coincide el texto sale mal de tamaño).
 pub fn build_ass(cues: &[Cue], style: &CaptionStyle, out_w: u32, out_h: u32) -> String {
     let font_name = style.font.unwrap_or("Sans");
-    let margin_v = (style.margin_v * out_h as f64) as u32;
+    // ASS espera píxeles del `PlayRes`, no una fracción: el valor va tal cual.
+    let margin_v = style.margin_v.min(out_h);
 
     let mut out = String::with_capacity(512 + cues.len() * 96);
     out.push_str("[Script Info]\n");
@@ -278,6 +282,13 @@ mod tests {
         assert!(ass.contains("PlayResX: 1080"));
         assert!(ass.contains("PlayResY: 1920"));
         assert!(ass.contains("Dialogue: 0,0:00:00.00,0:00:00.80,Default,,0,0,0,,uno dos"));
+        // Bug real: multiplicar `margin_v` por la altura lo mandaba a 499200 y
+        // los subtítulos quedaban fuera de cuadro sin que nada fallara.
+        assert!(
+            ass.contains(",60,60,260,1"),
+            "MarginV debe quedar en píxeles: {ass}"
+        );
+        assert!(!ass.contains("499200"));
     }
 
     #[test]

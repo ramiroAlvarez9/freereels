@@ -17,6 +17,10 @@ const HEURISTIC_MAX_MS: u64 = 45_000;
 /// Tope de clips por video. Es un límite de cantidad, no de duración.
 pub const DEFAULT_MAX_CLIPS: usize = 5;
 
+/// Cuántos candidatos se le ofrecen al usuario. Para un video de 2 h son ~20
+/// clips repartidos en toda la duración; el usuario elige cuáles renderizar.
+pub const DEFAULT_MAX_CANDIDATES: usize = 20;
+
 /// Piso de cordura: un segmento de menos de esto es un error de parseo, no una
 /// decisión editorial. No es un mínimo de producto.
 pub const MIN_SANE_SEGMENT_MS: u64 = 1_000;
@@ -82,11 +86,17 @@ fn group_phrases(words: &[Word]) -> Vec<Phrase> {
 /// Los límites son de la heurística, no del producto: existen para tener algo
 /// razonable sin LLM, no para imponer una duración.
 pub fn select_heuristic(words: &[Word]) -> Vec<Segment> {
+    select_heuristic_with_max(words, DEFAULT_MAX_CLIPS)
+}
+
+/// Igual que [`select_heuristic`], con tope de clips configurable. La pipeline
+/// pasa el suyo para que el límite sea uno solo, no dos que se contradicen.
+pub fn select_heuristic_with_max(words: &[Word], max_clips: usize) -> Vec<Segment> {
     let phrases = group_phrases(words);
     let mut segments: Vec<Segment> = Vec::new();
 
     let mut i = 0;
-    while i < phrases.len() && segments.len() < DEFAULT_MAX_CLIPS {
+    while i < phrases.len() && segments.len() < max_clips {
         let start_ms = phrases[i].start_ms;
         let mut end_ms = phrases[i].end_ms;
         let mut title_parts = vec![phrases[i].text.clone()];
@@ -99,14 +109,10 @@ pub fn select_heuristic(words: &[Word]) -> Vec<Segment> {
         }
 
         if end_ms - start_ms >= HEURISTIC_MIN_MS {
-            let mut title = title_parts.join(" ");
-            if title.chars().count() > 60 {
-                title = title.chars().take(60).collect();
-            }
             segments.push(Segment {
                 start_ms,
                 end_ms,
-                title,
+                title: truncate_title(&title_parts.join(" ")),
                 reason: "heurística".to_string(),
             });
         }
@@ -114,6 +120,126 @@ pub fn select_heuristic(words: &[Word]) -> Vec<Segment> {
     }
 
     segments
+}
+
+/// Genera **candidatos** que cubren todo el video, no solo el principio.
+///
+/// A diferencia de [`select_heuristic`], que corta al llegar al tope y por eso
+/// en un podcast de 2 h solo mira los primeros minutos, acá se arman ventanas
+/// de 15-45 s a lo largo de toda la transcripción. Si sobran candidatos, se
+/// muestrean de forma pareja para que el usuario vea todo el video.
+pub fn candidate_segments(words: &[Word], max: usize) -> Vec<Segment> {
+    if max == 0 {
+        return Vec::new();
+    }
+    let phrases = group_phrases(words);
+    let mut segments: Vec<Segment> = Vec::new();
+    let mut index = 0;
+
+    while index < phrases.len() {
+        let start_ms = phrases[index].start_ms;
+        let limit_ms = start_ms.saturating_add(HEURISTIC_MAX_MS);
+        let mut end_ms = phrases[index].end_ms;
+        let mut title = phrases[index].text.clone();
+        let mut next = index + 1;
+
+        // Sumar frases mientras la ventana no pase el máximo.
+        while next < phrases.len() && phrases[next].end_ms <= limit_ms {
+            end_ms = phrases[next].end_ms;
+            title.push(' ');
+            title.push_str(&phrases[next].text);
+            next += 1;
+        }
+
+        if end_ms.saturating_sub(start_ms) >= HEURISTIC_MIN_MS {
+            segments.push(Segment {
+                start_ms,
+                end_ms,
+                title: truncate_title(&title),
+                reason: "candidato".to_string(),
+            });
+        }
+        index = if next > index { next } else { index + 1 };
+    }
+
+    if segments.len() > max {
+        sample_evenly(segments, max)
+    } else {
+        segments
+    }
+}
+
+/// Toma `max` elementos repartidos a lo largo de la lista.
+fn sample_evenly(items: Vec<Segment>, max: usize) -> Vec<Segment> {
+    let total = items.len();
+    let mut sampled = Vec::with_capacity(max);
+    for step in 0..max {
+        let index = step * total / max;
+        if let Some(item) = items.get(index)
+            && sampled
+                .last()
+                .is_none_or(|last: &Segment| last.start_ms != item.start_ms)
+        {
+            sampled.push(item.clone());
+        }
+    }
+    sampled
+}
+
+fn truncate_title(text: &str) -> String {
+    if text.chars().count() > 60 {
+        text.chars().take(60).collect()
+    } else {
+        text.to_string()
+    }
+}
+
+/// Trozo de transcript con sus tiempos absolutos, para mandar de a uno al LLM.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TranscriptChunk {
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub text: String,
+}
+
+/// Parte el transcript en trozos de hasta `max_chars` caracteres, sin cortar
+/// frases. Una frase individual más larga que el límite viaja sola.
+pub fn chunk_transcript(words: &[Word], max_chars: usize) -> Vec<TranscriptChunk> {
+    let max_chars = max_chars.max(200);
+    let mut chunks: Vec<TranscriptChunk> = Vec::new();
+    let mut current: Option<TranscriptChunk> = None;
+
+    for phrase in group_phrases(words) {
+        let line = format!(
+            "{}\u{2013}{}: {}\n",
+            phrase.start_ms, phrase.end_ms, phrase.text
+        );
+        match &mut current {
+            None => {
+                current = Some(TranscriptChunk {
+                    start_ms: phrase.start_ms,
+                    end_ms: phrase.end_ms,
+                    text: line,
+                });
+            }
+            Some(chunk) if chunk.text.chars().count() + line.chars().count() <= max_chars => {
+                chunk.text.push_str(&line);
+                chunk.end_ms = phrase.end_ms;
+            }
+            Some(_) => {
+                chunks.push(current.take().expect("current existe"));
+                current = Some(TranscriptChunk {
+                    start_ms: phrase.start_ms,
+                    end_ms: phrase.end_ms,
+                    text: line,
+                });
+            }
+        }
+    }
+    if let Some(chunk) = current {
+        chunks.push(chunk);
+    }
+    chunks
 }
 
 /// Format the transcript compactly for the LLM.
@@ -228,7 +354,8 @@ fn extract_json(raw: &str) -> &str {
     s.trim()
 }
 
-fn parse_segments(raw: &str) -> anyhow::Result<Vec<Segment>> {
+/// Parsea la respuesta del LLM: acepta un array JSON o un bloque markdown.
+pub fn parse_segments(raw: &str) -> anyhow::Result<Vec<Segment>> {
     let cleaned = extract_json(raw);
     serde_json::from_str(cleaned)
         .with_context(|| format!("respuesta del LLM no es JSON válido: {cleaned}"))
@@ -361,6 +488,17 @@ mod tests {
     }
 
     #[test]
+    fn heuristic_respects_a_custom_clip_cap() {
+        // Frases cortas separadas por huecos: cada una dura más de 15 s.
+        let words: Vec<Word> = (0..10)
+            .map(|i| word("frase.", i * 20_000, i * 20_000 + 16_000))
+            .collect();
+        assert!(select_heuristic(&words).len() > 2, "hay más clips posibles");
+        assert_eq!(select_heuristic_with_max(&words, 2).len(), 2);
+        assert_eq!(select_heuristic_with_max(&words, 0).len(), 0);
+    }
+
+    #[test]
     fn heuristic_respects_minimum_duration() {
         let words = vec![word("corto.", 0, 1000)];
         assert!(select_heuristic(&words).is_empty());
@@ -448,6 +586,81 @@ mod tests {
             .collect();
         let kept = sanitize_segments(many, 600_000, 3);
         assert_eq!(kept.len(), 3);
+    }
+
+    #[test]
+    fn candidates_cover_the_whole_video_without_overlap() {
+        // 10 frases de 20 s: la heurística vieja solo miraba el principio.
+        let words: Vec<Word> = (0..10)
+            .map(|i| word("frase.", i * 20_000, i * 20_000 + 16_000))
+            .collect();
+        let candidates = candidate_segments(&words, 20);
+        assert!(candidates.len() >= 2);
+        let first = candidates.first().unwrap();
+        let last = candidates.last().unwrap();
+        assert_eq!(first.start_ms, 0);
+        assert!(last.start_ms > 60_000, "debe llegar al final: {last:?}");
+        for pair in candidates.windows(2) {
+            assert!(pair[0].end_ms <= pair[1].start_ms, "se solapan: {pair:?}");
+        }
+        for candidate in &candidates {
+            let duration = candidate.end_ms - candidate.start_ms;
+            assert!(
+                (HEURISTIC_MIN_MS..=HEURISTIC_MAX_MS).contains(&duration),
+                "{candidate:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn candidates_are_sampled_evenly_when_there_are_too_many() {
+        let words: Vec<Word> = (0..100)
+            .map(|i| word("frase.", i * 20_000, i * 20_000 + 16_000))
+            .collect();
+        let all = candidate_segments(&words, 1000);
+        assert!(all.len() > 5);
+        let sampled = candidate_segments(&words, 5);
+        assert_eq!(sampled.len(), 5);
+        assert_eq!(
+            sampled.first().unwrap().start_ms,
+            all.first().unwrap().start_ms
+        );
+        assert!(sampled.last().unwrap().start_ms > all[all.len() / 2].start_ms);
+    }
+
+    #[test]
+    fn candidate_generation_handles_zero_and_empty() {
+        assert!(candidate_segments(&[], 10).is_empty());
+        let words = vec![word("hola.", 0, 20_000)];
+        assert!(candidate_segments(&words, 0).is_empty());
+        assert_eq!(candidate_segments(&words, 10).len(), 1);
+    }
+
+    #[test]
+    fn transcript_chunks_keep_every_phrase_and_respect_the_budget() {
+        let words: Vec<Word> = (0..40)
+            .map(|i| word(&format!("palabra{i}."), i * 1_000, i * 1_000 + 900))
+            .collect();
+        let chunks = chunk_transcript(&words, 300);
+        assert!(chunks.len() > 1, "debería partirse");
+        for chunk in &chunks {
+            assert!(chunk.end_ms >= chunk.start_ms);
+            // El límite puede excederse por una sola frase, no por varias.
+            assert!(chunk.text.chars().count() <= 320, "{}", chunk.text.len());
+        }
+        let joined: String = chunks.iter().map(|chunk| chunk.text.clone()).collect();
+        for i in 0..40 {
+            assert!(joined.contains(&format!("palabra{i}.")), "falta palabra{i}");
+        }
+        assert_eq!(chunks.first().unwrap().start_ms, 0);
+        assert_eq!(chunks.last().unwrap().end_ms, 39_900);
+    }
+
+    #[test]
+    fn pasing_a_markdown_fence_works_for_llm_output() {
+        let raw =
+            "```json\n[{\"start_ms\":0,\"end_ms\":2000,\"title\":\"t\",\"reason\":\"r\"}]\n```";
+        assert_eq!(parse_segments(raw).unwrap().len(), 1);
     }
 
     #[test]

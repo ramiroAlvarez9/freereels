@@ -90,6 +90,17 @@ pub fn cache_dir() -> PathBuf {
     data_dir().join("cache")
 }
 
+/// Nombre de la carpeta de una corrida. Incluye el timestamp para que dos
+/// corridas no se pisen los clips (`01-...mp4` se repite en todas).
+pub fn run_dir_name(created_at_unix: u64) -> String {
+    format!("run-{created_at_unix}")
+}
+
+/// Carpeta donde caen los clips de una corrida: `clips/run-<unix>/`.
+pub fn run_dir(created_at_unix: u64) -> PathBuf {
+    clips_dir().join(run_dir_name(created_at_unix))
+}
+
 /// Creación perezosa: solo se toca el disco cuando hace falta, para que
 /// `data_dir()` sea pura (y testeable sin efectos).
 pub fn ensure_dir(dir: &Path) -> std::io::Result<PathBuf> {
@@ -101,6 +112,67 @@ pub fn ensure_dir(dir: &Path) -> std::io::Result<PathBuf> {
 /// `ffmpeg` → `ffmpeg.exe` en Windows, `ffmpeg` en mac/Linux.
 pub fn exe_name(stem: &str) -> String {
     Platform::host().exe_name(stem)
+}
+
+/// Largo máximo de la parte descriptiva de un nombre de archivo.
+pub const MAX_SLUG_CHARS: usize = 60;
+
+/// Convierte un título en un nombre de archivo seguro para Windows, macOS y
+/// Linux: minúsculas ASCII, palabras separadas por `-`, sin acentos, sin
+/// emojis y sin ninguno de los caracteres reservados `<>:"/\|?*`.
+///
+/// Un título vacío o puramente simbólico devuelve `"clip"`: es preferible un
+/// nombre feo a un archivo llamado `01-.mp4` (o a un error de creación).
+pub fn slugify(title: &str) -> String {
+    let mut slug = String::with_capacity(title.len());
+    let mut separator_pending = false;
+
+    for character in title.chars() {
+        let folded = fold_to_ascii(character);
+        if folded.is_ascii_alphanumeric() {
+            if separator_pending && !slug.is_empty() {
+                slug.push('-');
+            }
+            separator_pending = false;
+            slug.push(folded.to_ascii_lowercase());
+        } else {
+            // Espacios, puntuación, emojis y acentos no mapeables son un
+            // separador; varios seguidos producen uno solo.
+            separator_pending = true;
+        }
+    }
+
+    let truncated: String = slug.chars().take(MAX_SLUG_CHARS).collect();
+    let truncated = truncated.trim_end_matches('-');
+    if truncated.is_empty() {
+        "clip".to_string()
+    } else {
+        truncated.to_string()
+    }
+}
+
+/// Nombre del clip `index` (0-based) para un título: `01-como-empezar.mp4`.
+///
+/// El prefijo numérico ordena los clips en la carpeta y evita colisiones entre
+/// dos títulos iguales o vacíos.
+pub fn clip_filename(index: usize, title: &str) -> String {
+    format!("{:02}-{}.mp4", index + 1, slugify(title))
+}
+
+/// Reduce los acentos latinos más comunes a su letra base. No es una
+/// transliteración completa (eso necesitaría una dependencia); cubre el
+/// castellano, que es el idioma de los títulos de este producto.
+fn fold_to_ascii(character: char) -> char {
+    match character {
+        'á' | 'à' | 'â' | 'ä' | 'ã' | 'å' | 'Á' | 'À' | 'Â' | 'Ä' | 'Ã' | 'Å' => 'a',
+        'é' | 'è' | 'ê' | 'ë' | 'É' | 'È' | 'Ê' | 'Ë' => 'e',
+        'í' | 'ì' | 'î' | 'ï' | 'Í' | 'Ì' | 'Î' | 'Ï' => 'i',
+        'ó' | 'ò' | 'ô' | 'ö' | 'õ' | 'Ó' | 'Ò' | 'Ô' | 'Ö' | 'Õ' => 'o',
+        'ú' | 'ù' | 'û' | 'ü' | 'Ú' | 'Ù' | 'Û' | 'Ü' => 'u',
+        'ñ' | 'Ñ' => 'n',
+        'ç' | 'Ç' => 'c',
+        other => other,
+    }
 }
 
 #[cfg(test)]
@@ -137,6 +209,73 @@ mod tests {
             assert!(!root.as_os_str().is_empty(), "{platform:?}");
             assert!(root.join(APP_DIR).ends_with(APP_DIR));
         }
+    }
+
+    #[test]
+    fn slugify_folds_spanish_accents() {
+        assert_eq!(slugify("Cómo empezar en IA"), "como-empezar-en-ia");
+        assert_eq!(slugify("Añadir ünidades"), "anadir-unidades");
+        assert_eq!(
+            slugify("Programación en Español"),
+            "programacion-en-espanol"
+        );
+    }
+
+    #[test]
+    fn slugify_strips_emojis_and_punctuation() {
+        assert_eq!(slugify("🎬 ¡Hola, mundo! 🔥"), "hola-mundo");
+        assert_eq!(slugify("¿Qué es la IA? (2026)"), "que-es-la-ia-2026");
+        assert_eq!(slugify("50% de descuento"), "50-de-descuento");
+    }
+
+    #[test]
+    fn slugify_falls_back_to_clip_when_nothing_survives() {
+        assert_eq!(slugify(""), "clip");
+        assert_eq!(slugify("   "), "clip");
+        assert_eq!(slugify("🔥🎬✨"), "clip");
+        assert_eq!(slugify("///:::"), "clip");
+    }
+
+    #[test]
+    fn slugify_removes_reserved_windows_characters() {
+        // Ninguno de estos puede aparecer en un nombre de archivo en Windows.
+        let slug = slugify(r#"a<b>c:d"e/f\g|h?i*j"#);
+        assert_eq!(slug, "a-b-c-d-e-f-g-h-i-j");
+        for forbidden in ['<', '>', ':', '"', '/', '\\', '|', '?', '*'] {
+            assert!(!slug.contains(forbidden), "{slug}");
+        }
+    }
+
+    #[test]
+    fn slugify_collapses_separators_and_trims_edges() {
+        assert_eq!(slugify("  hola    mundo  "), "hola-mundo");
+        assert_eq!(slugify("---hola---"), "hola");
+    }
+
+    #[test]
+    fn slugify_truncates_without_a_trailing_dash() {
+        let slug = slugify(&"palabra ".repeat(20));
+        assert!(slug.chars().count() <= MAX_SLUG_CHARS, "{slug}");
+        assert!(!slug.ends_with('-'), "{slug}");
+        assert!(slug.starts_with("palabra-palabra"));
+    }
+
+    #[test]
+    fn run_dir_name_is_stable_and_sortable() {
+        assert_eq!(run_dir_name(1_760_000_000), "run-1760000000");
+        // Sin separadores de ruta: siempre se combina con `join`.
+        assert!(!run_dir_name(1).contains(['/', '\\']));
+    }
+
+    #[test]
+    fn clip_filename_prefixes_with_a_stable_index() {
+        assert_eq!(
+            clip_filename(0, "Cómo empezar en IA"),
+            "01-como-empezar-en-ia.mp4"
+        );
+        assert_eq!(clip_filename(9, "Otra cosa"), "10-otra-cosa.mp4");
+        // Dos títulos vacíos no colisionan: el índice los distingue.
+        assert_ne!(clip_filename(0, ""), clip_filename(1, ""));
     }
 
     #[test]

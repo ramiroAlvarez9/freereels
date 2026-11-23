@@ -10,10 +10,12 @@
 //!   funciones puras), así una versión web futura no necesita reescribirlos.
 
 pub mod app;
+pub mod chatgpt;
 pub mod config;
 pub mod ffmpeg;
 pub mod model;
 pub mod paths;
+pub mod pipeline;
 pub mod render;
 pub mod select;
 pub mod subtitle;

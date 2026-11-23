@@ -1,15 +1,31 @@
-//! Transcription via AssemblyAI (word-level timestamps).
+//! Transcripción con timestamps por palabra.
 //!
-//! Flow: upload local file → submit transcript job → poll → `Vec<Word>`.
-//! Requires a real AssemblyAI key to run (integration-tested separately).
+//! El transporte (HTTP a AssemblyAI) y el parseo están **separados**: el
+//! parseo vive en `parse_transcript`, que es una función pura testeable con un
+//! JSON guardado en `tests/fixtures/`. Sin esa separación, probar el pipeline
+//! costaría una key y plata en cada corrida.
+//!
+//! La app habla con AssemblyAI a través del trait [`Transcriber`]; los tests
+//! usan [`Fixture`], que devuelve las palabras ya resueltas.
 
+use crate::ffmpeg;
 use crate::model::Word;
 use anyhow::Context;
-use reqwest::multipart;
-use std::path::Path;
-use std::time::Duration;
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::time::{Duration, Instant};
 
 const BASE: &str = "https://api.assemblyai.com/v2";
+
+/// Cuánto esperar como máximo a que AssemblyAI termine una transcripción.
+/// Dos horas de audio tardan minutos, no horas; el tope existe para no dejar
+/// la UI girando para siempre si la API se queda en `queued`.
+const POLL_TIMEOUT: Duration = Duration::from_secs(3 * 60 * 60);
+
+/// AssemblyAI puede devolver un cuerpo enorme en un error. Recortamos para que
+/// el mensaje entre en la UI sin perder el motivo.
+const MAX_ERROR_CHARS: usize = 600;
 
 #[derive(Debug, serde::Deserialize)]
 struct UploadResponse {
@@ -21,6 +37,103 @@ struct TranscriptResponse {
     id: String,
     status: String,
     words: Option<Vec<Word>>,
+    /// AssemblyAI pone acá el motivo cuando `status == "error"`.
+    error: Option<String>,
+}
+
+/// Respuesta completa de `GET /v2/transcript/:id`, reducida a lo que usamos.
+#[derive(Debug, serde::Deserialize)]
+struct WordResponse {
+    words: Option<Vec<Word>>,
+}
+
+/// Convierte la respuesta JSON de AssemblyAI en palabras.
+///
+/// Es pura (no toca disco ni red) para poder testearla con el fixture. Una
+/// respuesta sin `words` no es un error: un audio sin habla produce un
+/// transcript válido y vacío, y ese caso lo decide la selección, no el parseo.
+pub fn parse_transcript(json: &str) -> anyhow::Result<Vec<Word>> {
+    let response: WordResponse = serde_json::from_str(json)
+        .context("AssemblyAI devolvió un JSON de transcripción inválido")?;
+    Ok(response.words.unwrap_or_default())
+}
+
+/// De dónde salen las palabras del video.
+///
+/// El futuro se devuelve boxeado (en vez de `async fn` en el trait) para que
+/// el trait sea usable como `Box<dyn Transcriber>`: la pipeline elige el
+/// transcriptor en runtime (AssemblyAI real o fixture en tests) sin volverse
+/// genérica en toda su firma.
+pub trait Transcriber: Send + Sync {
+    fn transcribe<'a>(
+        &'a self,
+        path: &'a Path,
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<Vec<Word>>> + Send + 'a>>;
+}
+
+/// Transcriptor real: extrae el audio, lo sube y consulta AssemblyAI.
+#[derive(Debug, Clone)]
+pub struct AssemblyAi {
+    key: String,
+    /// ffmpeg se usa para no subir el video entero: AssemblyAI solo necesita
+    /// el audio, y así un podcast de 2 h entra cómodo en el límite de 2.2 GB.
+    ffmpeg: PathBuf,
+}
+
+impl AssemblyAi {
+    pub fn new(key: impl Into<String>, ffmpeg: impl Into<PathBuf>) -> Self {
+        Self {
+            key: key.into(),
+            ffmpeg: ffmpeg.into(),
+        }
+    }
+}
+
+impl Transcriber for AssemblyAi {
+    fn transcribe<'a>(
+        &'a self,
+        path: &'a Path,
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<Vec<Word>>> + Send + 'a>> {
+        Box::pin(async move {
+            let temp = tempfile::tempdir().context("no se pudo crear el temporal del audio")?;
+            let audio_path = temp.path().join("audio.m4a");
+
+            let ffmpeg = self.ffmpeg.clone();
+            let source = path.to_path_buf();
+            let audio = audio_path.clone();
+            tokio::task::spawn_blocking(move || ffmpeg::extract_audio(&ffmpeg, &source, &audio))
+                .await
+                .context("la extracción de audio se cortó")??;
+
+            let bytes = tokio::fs::read(&audio_path)
+                .await
+                .with_context(|| format!("no se pudo leer {}", audio_path.display()))?;
+
+            let client = client();
+            let audio_url = upload(&client, &self.key, bytes).await?;
+            let id = submit(&client, &self.key, &audio_url).await?;
+            poll(&client, &self.key, &id).await
+        })
+    }
+}
+
+/// Transcriptor de tests: devuelve palabras predefinidas sin red ni costo.
+#[derive(Debug, Clone, Default)]
+pub struct Fixture(pub Vec<Word>);
+
+impl Fixture {
+    pub fn new(words: Vec<Word>) -> Self {
+        Self(words)
+    }
+}
+
+impl Transcriber for Fixture {
+    fn transcribe<'a>(
+        &'a self,
+        _path: &'a Path,
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<Vec<Word>>> + Send + 'a>> {
+        Box::pin(async move { Ok(self.0.clone()) })
+    }
 }
 
 fn client() -> reqwest::Client {
@@ -30,72 +143,392 @@ fn client() -> reqwest::Client {
         .expect("failed to build http client")
 }
 
-/// Upload a local media file and return its hosted URL.
-async fn upload(client: &reqwest::Client, key: &str, path: &Path) -> anyhow::Result<String> {
-    let bytes = tokio::fs::read(path)
-        .await
-        .with_context(|| format!("no se pudo leer {}", path.display()))?;
+/// Sube el audio ya extraído y devuelve su URL hospedada.
+///
+/// `/v2/upload` espera **los bytes crudos** con `Content-Type:
+/// application/octet-stream` (así lo muestran los ejemplos de la API). Con
+/// multipart, AssemblyAI guardaba el sobre MIME completo y al transcribir
+/// fallaba con "File type application/octet-stream (data)".
+async fn upload(client: &reqwest::Client, key: &str, bytes: Vec<u8>) -> anyhow::Result<String> {
+    upload_to(client, BASE, key, bytes).await
+}
 
-    let file_name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "input.mp4".to_string());
-
-    let part = multipart::Part::bytes(bytes).file_name(file_name);
-    let form = multipart::Form::new().part("file", part);
-
-    let resp: UploadResponse = client
-        .post(format!("{BASE}/upload"))
+async fn upload_to(
+    client: &reqwest::Client,
+    base: &str,
+    key: &str,
+    bytes: Vec<u8>,
+) -> anyhow::Result<String> {
+    let resp = client
+        .post(format!("{base}/upload"))
         .header("authorization", key)
-        .multipart(form)
+        .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+        // Un audio de 2 h son ~60-100 MB: con el timeout global de 10 min, una
+        // conexión lenta lo corta a mitad de subida.
+        .timeout(Duration::from_secs(30 * 60))
+        .body(bytes)
         .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await?;
+        .await
+        .context("no se pudo subir el audio a AssemblyAI")?;
 
-    Ok(resp.upload_url)
+    let uploaded: UploadResponse = read_json(resp, "la subida del audio").await?;
+    Ok(uploaded.upload_url)
 }
 
 /// Submit a transcript job for a hosted audio URL.
 async fn submit(client: &reqwest::Client, key: &str, audio_url: &str) -> anyhow::Result<String> {
-    let resp: TranscriptResponse = client
+    let resp = client
         .post(format!("{BASE}/transcript"))
         .header("authorization", key)
         .json(&serde_json::json!({ "audio_url": audio_url }))
         .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await?;
+        .await
+        .context("no se pudo enviar el audio a transcribir")?;
 
-    Ok(resp.id)
+    let transcript: TranscriptResponse = read_json(resp, "el envío a transcripción").await?;
+    Ok(transcript.id)
 }
 
 /// Poll until the job finishes and return word-level timestamps.
 async fn poll(client: &reqwest::Client, key: &str, id: &str) -> anyhow::Result<Vec<Word>> {
+    let deadline = Instant::now() + POLL_TIMEOUT;
+
     loop {
-        let resp: TranscriptResponse = client
+        let resp = client
             .get(format!("{BASE}/transcript/{id}"))
             .header("authorization", key)
             .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?;
+            .await
+            .context("no se pudo consultar el estado de la transcripción")?;
+
+        let resp: TranscriptResponse = read_json(resp, "la consulta del transcript").await?;
 
         match resp.status.as_str() {
             "completed" => return Ok(resp.words.unwrap_or_default()),
-            "error" => anyhow::bail!("AssemblyAI devolvió un error en la transcripción"),
-            _ => tokio::time::sleep(Duration::from_secs(2)).await,
+            "error" => anyhow::bail!("{}", transcript_failure(&resp)),
+            _ if Instant::now() >= deadline => {
+                anyhow::bail!(
+                    "AssemblyAI no terminó la transcripción en {} horas (estado: {}). Reintentá más tarde.",
+                    POLL_TIMEOUT.as_secs() / 3600,
+                    resp.status
+                )
+            }
+            _ => tokio::time::sleep(Duration::from_secs(3)).await,
         }
     }
 }
 
-/// Full transcription: local file → word-level timestamps.
-pub async fn transcribe_file(key: &str, path: &Path) -> anyhow::Result<Vec<Word>> {
-    let client = client();
-    let audio_url = upload(&client, key, path).await?;
-    let id = submit(&client, key, &audio_url).await?;
-    poll(&client, key, &id).await
+/// Convierte una respuesta HTTP en el JSON esperado, con un error que diga
+/// **qué** devolvió AssemblyAI.
+///
+/// `error_for_status()` descartaba el cuerpo, así que un 402, un 401 o un 413
+/// se veían todos igual: "AssemblyAI devolvió un error". Eso hacía imposible
+/// diagnosticar desde la UI.
+async fn read_json<T: serde::de::DeserializeOwned>(
+    resp: reqwest::Response,
+    what: &str,
+) -> anyhow::Result<T> {
+    let status = resp.status().as_u16();
+    let body = resp.text().await.unwrap_or_default();
+
+    if !(200..300).contains(&status) {
+        anyhow::bail!("{}", api_error(what, status, &body));
+    }
+
+    serde_json::from_str(&body).with_context(|| {
+        format!(
+            "AssemblyAI devolvió algo inesperado en {what}: {}",
+            truncate_body(&body)
+        )
+    })
+}
+
+/// Mensaje de error con el código HTTP, una pista accionable y el texto de la API.
+fn api_error(what: &str, status: u16, body: &str) -> String {
+    let hint = match status {
+        401 | 403 => " — la key de AssemblyAI es inválida o no tiene permisos",
+        402 => " — la cuenta de AssemblyAI no tiene saldo o plan activo",
+        413 => " — el audio supera el límite de tamaño (2.2 GB)",
+        429 => " — demasiadas solicitudes seguidas; esperá unos segundos",
+        _ => "",
+    };
+    format!(
+        "Falló {what} en AssemblyAI (HTTP {status}){hint}: {}",
+        api_detail(body)
+    )
+}
+
+/// Extrae `{"error": "..."}` del cuerpo; si no hay JSON, muestra el cuerpo crudo.
+fn api_detail(body: &str) -> String {
+    let detail = serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("error")
+                .and_then(|error| error.as_str())
+                .map(str::to_string)
+                .or_else(|| {
+                    value
+                        .get("message")
+                        .and_then(|message| message.as_str())
+                        .map(str::to_string)
+                })
+        })
+        .unwrap_or_else(|| body.to_string());
+
+    if detail.trim().is_empty() {
+        "sin detalle".to_string()
+    } else {
+        truncate_body(&detail)
+    }
+}
+
+fn truncate_body(body: &str) -> String {
+    let body = body.trim();
+    if body.chars().count() <= MAX_ERROR_CHARS {
+        return body.to_string();
+    }
+    let cut: String = body.chars().take(MAX_ERROR_CHARS).collect();
+    format!("{cut}…")
+}
+
+/// Motivo del fallo cuando el transcript queda en `status: "error"`.
+fn transcript_failure(resp: &TranscriptResponse) -> String {
+    let detail = resp
+        .error
+        .as_deref()
+        .map(truncate_body)
+        .unwrap_or_else(|| "AssemblyAI no dio un motivo; probá de nuevo".to_string());
+    format!(
+        "AssemblyAI falló al transcribir el audio (transcript {}): {detail}",
+        resp.id
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Fixture real de respuesta de AssemblyAI, embebido en el binario de test:
+    /// `include_str!` no toca disco al correr, así el test sigue siendo unitario.
+    const FIXTURE: &str = include_str!("../tests/fixtures/transcript.json");
+
+    #[test]
+    fn parses_a_real_assemblyai_response() {
+        let words = parse_transcript(FIXTURE).expect("el fixture debe parsear");
+        assert_eq!(words.len(), 11);
+        assert_eq!(words[0].text, "Cómo");
+        assert_eq!((words[0].start_ms, words[0].end_ms), (0, 320));
+        assert_eq!(words[10].text, "real.");
+        assert_eq!((words[10].start_ms, words[10].end_ms), (3300, 3800));
+    }
+
+    #[test]
+    fn parser_ignores_unknown_fields() {
+        // AssemblyAI agrega campos con el tiempo (`punctuated_word`,
+        // `extra_field_the_app_ignores`...). Si el parseo los exigiera, la app
+        // se rompería con cada cambio de la API.
+        assert!(FIXTURE.contains("extra_field_the_app_ignores"));
+        assert!(parse_transcript(FIXTURE).is_ok());
+    }
+
+    #[test]
+    fn broken_json_fails_with_context() {
+        let error = parse_transcript("{ esto no es json").expect_err("debe fallar");
+        let message = error.to_string();
+        assert!(
+            message.contains("JSON de transcripción inválido"),
+            "error sin contexto: {message}"
+        );
+    }
+
+    #[test]
+    fn a_transcript_without_words_is_empty_not_an_error() {
+        let words = parse_transcript(r#"{"id":"x","status":"completed"}"#).unwrap();
+        assert!(words.is_empty());
+        let words = parse_transcript(r#"{"words":null}"#).unwrap();
+        assert!(words.is_empty());
+    }
+
+    #[test]
+    fn fixture_words_are_ordered_and_within_bounds() {
+        let words = parse_transcript(FIXTURE).unwrap();
+        for pair in words.windows(2) {
+            assert!(
+                pair[0].end_ms <= pair[1].start_ms,
+                "palabras desordenadas: {pair:?}"
+            );
+        }
+        assert!(words.iter().all(|word| word.start_ms <= word.end_ms));
+    }
+
+    #[tokio::test]
+    async fn fixture_transcriber_returns_the_words_without_network() {
+        let words = parse_transcript(FIXTURE).unwrap();
+        let transcriber = Fixture::new(words.clone());
+        let returned = transcriber
+            .transcribe(Path::new("/no/existe.mp4"))
+            .await
+            .expect("un fixture no debe leer el archivo");
+        assert_eq!(returned.len(), words.len());
+        assert_eq!(returned[3].text, "IA.");
+    }
+
+    #[test]
+    fn transcriber_is_usable_as_a_boxed_trait_object() {
+        // La pipeline guarda `Box<dyn Transcriber>`: si el trait dejara de ser
+        // dyn-compatible, esto no compilaría.
+        let _boxed: Box<dyn Transcriber> = Box::new(Fixture::default());
+    }
+
+    #[test]
+    fn api_error_explains_a_bad_key() {
+        let message = api_error("la subida del audio", 401, r#"{"error":"Invalid API key"}"#);
+        assert!(message.contains("HTTP 401"), "sin código: {message}");
+        assert!(
+            message.contains("key de AssemblyAI"),
+            "sin pista: {message}"
+        );
+        assert!(
+            message.contains("Invalid API key"),
+            "sin detalle: {message}"
+        );
+    }
+
+    #[test]
+    fn api_error_explains_no_balance() {
+        let message = api_error("el envío a transcripción", 402, "");
+        assert!(message.contains("HTTP 402"));
+        assert!(message.contains("saldo"), "sin pista de saldo: {message}");
+        assert!(message.contains("sin detalle"));
+    }
+
+    #[test]
+    fn api_error_prefers_the_api_message_over_raw_json() {
+        let message = api_error(
+            "la consulta del transcript",
+            400,
+            r#"{"message":"bad audio"}"#,
+        );
+        assert!(message.contains("bad audio"));
+        assert!(
+            !message.contains("\"message\""),
+            "mostró el JSON crudo: {message}"
+        );
+    }
+
+    #[test]
+    fn api_error_truncates_giant_bodies() {
+        let body = "x".repeat(MAX_ERROR_CHARS * 3);
+        let message = api_error("la subida del audio", 500, &body);
+        assert!(message.ends_with('…'), "no recortó: {message}");
+        assert!(
+            message.chars().count() < MAX_ERROR_CHARS + 200,
+            "quedó demasiado largo: {} chars",
+            message.chars().count()
+        );
+    }
+
+    #[test]
+    fn transcript_failure_names_the_transcript_and_the_reason() {
+        let resp: TranscriptResponse = serde_json::from_str(
+            r#"{"id":"tr_123","status":"error","error":"Audio duration is too short"}"#,
+        )
+        .unwrap();
+        let message = transcript_failure(&resp);
+        assert!(message.contains("tr_123"), "sin id: {message}");
+        assert!(
+            message.contains("Audio duration is too short"),
+            "sin motivo: {message}"
+        );
+    }
+
+    #[test]
+    fn transcript_failure_without_reason_says_so() {
+        let resp: TranscriptResponse =
+            serde_json::from_str(r#"{"id":"tr_1","status":"error"}"#).unwrap();
+        assert!(transcript_failure(&resp).contains("no dio un motivo"));
+    }
+
+    /// Regresión: `/v2/upload` recibe bytes crudos. Con multipart, AssemblyAI
+    /// guardaba el sobre MIME y fallaba con "File type application/octet-stream
+    /// (data)". Se usa un servidor local: el test no sale a internet.
+    #[tokio::test]
+    async fn upload_sends_raw_bytes_as_octet_stream() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            let mut buffer = [0u8; 4096];
+
+            let header_end = loop {
+                let read = stream.read(&mut buffer).unwrap();
+                if read == 0 {
+                    break None;
+                }
+                request.extend_from_slice(&buffer[..read]);
+                if let Some(pos) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break Some(pos);
+                }
+            };
+            let Some(header_end) = header_end else {
+                return (String::new(), Vec::new());
+            };
+
+            let headers = String::from_utf8_lossy(&request[..header_end]).to_string();
+            let length = headers
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    if name.eq_ignore_ascii_case("content-length") {
+                        value.trim().parse::<usize>().ok()
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(0);
+
+            while request.len() < header_end + 4 + length {
+                let read = stream.read(&mut buffer).unwrap();
+                if read == 0 {
+                    break;
+                }
+                request.extend_from_slice(&buffer[..read]);
+            }
+            let body = request[header_end + 4..].to_vec();
+
+            let payload = r#"{"upload_url":"https://cdn.example/upload/1"}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                payload.len(),
+                payload
+            );
+            stream.write_all(response.as_bytes()).unwrap();
+            (headers, body)
+        });
+
+        let url = upload_to(
+            &client(),
+            &format!("http://{addr}"),
+            "test-key",
+            b"audio-bytes".to_vec(),
+        )
+        .await
+        .expect("la subida debe funcionar");
+        assert_eq!(url, "https://cdn.example/upload/1");
+
+        let (headers, body) = server.join().unwrap();
+        let headers = headers.to_ascii_lowercase();
+        assert!(
+            headers.contains("content-type: application/octet-stream"),
+            "content-type incorrecto:\n{headers}"
+        );
+        assert!(!headers.contains("multipart/form-data"), "mandó multipart");
+        assert_eq!(body, b"audio-bytes", "el cuerpo no es el audio crudo");
+    }
 }

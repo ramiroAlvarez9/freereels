@@ -8,8 +8,10 @@
 //! Por eso hay un *doctor* (`probe`) que se corre una vez y cachea el resultado.
 
 use crate::paths;
+use anyhow::Context;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output, Stdio};
 
 /// Clave de la variable de entorno: permite apuntar a un ffmpeg propio.
 pub const ENV_OVERRIDE: &str = "FREEREELS_FFMPEG";
@@ -143,9 +145,24 @@ pub fn probe(program: &Path) -> anyhow::Result<Capabilities> {
     })
 }
 
-fn run(program: &Path, args: &[&str]) -> anyhow::Result<String> {
+/// Ejecuta un programa y exige que termine con éxito.
+///
+/// La razón de existir: cuando ffmpeg falla, `Command::output()` no dice nada
+/// útil. Sin el stderr real, el usuario (y el test) solo ve "falló" y no puede
+/// distinguir un filtro mal armado de un archivo inexistente. El error incluye
+/// la cola del log, acotada para no volcar megabytes en la UI.
+pub fn exec<I, S>(program: &Path, args: I) -> anyhow::Result<Output>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    let args: Vec<OsString> = args
+        .into_iter()
+        .map(|arg| arg.as_ref().to_os_string())
+        .collect();
+
     let mut command = Command::new(program);
-    command.args(args);
+    command.args(&args).stdin(Stdio::null());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -155,6 +172,46 @@ fn run(program: &Path, args: &[&str]) -> anyhow::Result<String> {
     let output = command
         .output()
         .map_err(|e| anyhow::anyhow!("no se pudo ejecutar {}: {e}", program.display()))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        // ffmpeg escribe el detalle en stderr; si no hubo, stdout es el plan B.
+        let log = if stderr.trim().is_empty() {
+            &stdout
+        } else {
+            &stderr
+        };
+        anyhow::bail!(
+            "{} falló ({}):\n{}",
+            program.display(),
+            output.status,
+            tail(log, MAX_ERROR_LOG_CHARS)
+        );
+    }
+    Ok(output)
+}
+
+/// Cuántos caracteres del log de ffmpeg viajan en un error.
+const MAX_ERROR_LOG_CHARS: usize = 4_000;
+
+/// Últimos `max_chars` caracteres, respetando límites de UTF-8. El log de
+/// ffmpeg termina con el error real; el principio es ruido de build.
+fn tail(text: &str, max_chars: usize) -> &str {
+    let total = text.chars().count();
+    if total <= max_chars {
+        return text;
+    }
+    let start = text
+        .char_indices()
+        .nth(total - max_chars)
+        .map(|(index, _)| index)
+        .unwrap_or(0);
+    &text[start..]
+}
+
+fn run(program: &Path, args: &[&str]) -> anyhow::Result<String> {
+    let output = exec(program, args)?;
     let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
     text.push_str(&String::from_utf8_lossy(&output.stderr));
     Ok(text)
@@ -174,6 +231,67 @@ pub struct VideoInfo {
     pub width: u32,
     pub height: u32,
     pub duration_secs: f64,
+    /// Si no hay pista de audio, el render no debe intentar mapearla ni
+    /// aplicarle fades: un video mudo es un caso válido, no un error.
+    pub has_audio: bool,
+}
+
+/// Argumentos para extraer solo el audio, mono a 16 kHz.
+///
+/// AssemblyAI transcribe habla: no necesita el video. Extraer el audio antes de
+/// subir convierte un archivo de 2 h y varios GB (que excede el límite de
+/// 2.2 GB de `/v2/upload`) en ~60-100 MB, y evita leer el video entero en RAM.
+pub fn audio_extract_args(source: &Path, out: &Path) -> Vec<OsString> {
+    vec![
+        "-hide_banner".into(),
+        "-y".into(),
+        "-i".into(),
+        source.as_os_str().to_os_string(),
+        "-vn".into(),
+        // Sin pista de audio no hay nada que transcribir: que falle acá y no
+        // con un error críptico de AssemblyAI.
+        "-map".into(),
+        "0:a:0".into(),
+        "-ac".into(),
+        "1".into(),
+        "-ar".into(),
+        "16000".into(),
+        "-c:a".into(),
+        "aac".into(),
+        "-b:a".into(),
+        "64k".into(),
+        // `moov` al principio: algunos decodificadores solo miran la cabecera y
+        // con el átomo al final no reconocen el archivo.
+        "-movflags".into(),
+        "+faststart".into(),
+        out.as_os_str().to_os_string(),
+    ]
+}
+
+/// Extrae el audio de un video a `out` (m4a/AAC). Ver [`audio_extract_args`].
+pub fn extract_audio(program: &Path, source: &Path, out: &Path) -> anyhow::Result<()> {
+    if let Some(parent) = out.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("no se pudo crear {}", parent.display()))?;
+    }
+    exec(program, audio_extract_args(source, out)).with_context(|| {
+        format!(
+            "no se pudo extraer el audio de {} (¿tiene pista de audio?)",
+            source.display()
+        )
+    })?;
+    Ok(())
+}
+
+/// Duración en segundos de un archivo, vía `ffmpeg -i`.
+///
+/// No usamos `ffprobe` aparte a propósito: la app resuelve **un** binario de
+/// ffmpeg (`ffmpeg::resolve`) y no hay garantía de que `ffprobe` esté al lado.
+/// El `-i` de ffmpeg imprime la misma metadata.
+pub fn ffprobe_duration(program: &Path, file: &Path) -> anyhow::Result<f64> {
+    probe_video(program, file).map(|info| info.duration_secs)
 }
 
 /// Lee ancho, alto y duración con `ffmpeg -i`. No decodifica: ffmpeg imprime
@@ -231,7 +349,17 @@ pub fn parse_video_info(log: &str) -> Option<VideoInfo> {
         width: width?,
         height: height?,
         duration_secs: duration_secs?,
+        has_audio: parse_has_audio(log),
     })
+}
+
+/// ¿El log de `ffmpeg -i` lista una pista de audio?
+///
+/// Busca "Audio:" dentro de una línea de stream, no en cualquier lado: un
+/// archivo de subtítulos o un metadato que diga "Audio:" no es una pista.
+fn parse_has_audio(log: &str) -> bool {
+    log.lines()
+        .any(|line| line.contains("Stream #") && line.contains("Audio:"))
 }
 
 /// `HH:MM:SS.cc` → segundos. `N/A` y basura devuelven `None`.
@@ -346,11 +474,127 @@ Input #0, mov,mp4,m4a,3gp,3g2,mj2, from 'clip.mp4':
     major_brand     : isom
   Duration: 00:01:32.45, start: 0.000000, bitrate: 1234 kb/s
   Stream #0:0[0x1](und): Video: h264 (High), yuv420p(tv, progressive), 1920x1080, 30 fps
+  Stream #0:1[0x2](und): Audio: aac (LC), 48000 Hz, stereo, fltp, 128 kb/s
 ";
         let info = parse_video_info(log).expect("debe parsear");
         assert_eq!(info.width, 1920);
         assert_eq!(info.height, 1080);
         assert!((info.duration_secs - 92.45).abs() < 1e-6);
+        assert!(info.has_audio);
+    }
+
+    #[test]
+    fn detects_a_video_without_an_audio_stream() {
+        let log = "\
+Input #0, mov,mp4,m4a,3gp,3g2,mj2, from 'mudo.mp4':
+  Duration: 00:00:02.00, start: 0.000000, bitrate: 200 kb/s
+  Stream #0:0[0x1](und): Video: h264 (High), yuv420p(tv, progressive), 1280x720, 30 fps
+";
+        let info = parse_video_info(log).expect("debe parsear");
+        assert!(!info.has_audio, "no hay línea de Audio:");
+    }
+
+    #[test]
+    fn audio_metadata_alone_is_not_an_audio_stream() {
+        // "Audio:" puede aparecer en un tag o en el nombre de un archivo; solo
+        // cuenta si está en una línea de stream.
+        let log = "\
+Input #0, mov,mp4,m4a,3gp,3g2,mj2, from 'Audio: demo.mp4':
+  Metadata:
+    comment         : Audio: grabado en vivo
+  Duration: 00:00:10.00, start: 0.000000, bitrate: 200 kb/s
+  Stream #0:0[0x1](und): Video: h264 (High), yuv420p(tv, progressive), 640x360, 30 fps
+";
+        let info = parse_video_info(log).expect("debe parsear");
+        assert!(!info.has_audio);
+    }
+
+    #[cfg(unix)]
+    fn shell() -> PathBuf {
+        PathBuf::from("sh")
+    }
+
+    #[cfg(windows)]
+    fn shell() -> PathBuf {
+        PathBuf::from("cmd")
+    }
+
+    #[cfg(unix)]
+    fn fail_args() -> Vec<&'static str> {
+        vec!["-c", "echo 'boom real' >&2; exit 3"]
+    }
+
+    #[cfg(windows)]
+    fn fail_args() -> Vec<&'static str> {
+        vec!["/C", "echo boom real 1>&2 & exit /b 3"]
+    }
+
+    #[test]
+    fn audio_extraction_drops_video_and_downmixes() {
+        let args: Vec<String> = audio_extract_args(
+            Path::new("/videos/podcast.mp4"),
+            Path::new("/tmp/audio.m4a"),
+        )
+        .iter()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+        assert!(args.contains(&"-vn".to_string()));
+        assert!(args.windows(2).any(|w| w == ["-map", "0:a:0"]));
+        assert!(args.windows(2).any(|w| w == ["-ac", "1"]));
+        assert!(args.windows(2).any(|w| w == ["-ar", "16000"]));
+        assert!(args.windows(2).any(|w| w == ["-movflags", "+faststart"]));
+        assert_eq!(args.last().unwrap(), "/tmp/audio.m4a");
+        assert!(args.iter().any(|a| a == "-i"));
+        assert!(
+            args.iter().position(|a| a == "-i").unwrap()
+                < args.iter().position(|a| a == "-map").unwrap()
+        );
+    }
+
+    #[test]
+    fn exec_failure_reports_the_real_stderr() {
+        // DoD de T2: el error de un comando inválido incluye el stderr, no
+        // solo "falló". Sin esto, un filtro mal armado es indistinguible de un
+        // archivo inexistente.
+        let error = exec(&shell(), fail_args()).expect_err("debe fallar");
+        let message = error.to_string();
+        assert!(
+            message.contains("boom real"),
+            "mensaje sin stderr: {message}"
+        );
+        assert!(message.contains("3"), "mensaje sin exit code: {message}");
+    }
+
+    #[test]
+    fn exec_success_returns_stdout() {
+        #[cfg(unix)]
+        let args = ["-c", "printf hola"];
+        #[cfg(windows)]
+        let args = ["/C", "echo hola"];
+
+        let output = exec(&shell(), args).expect("debe funcionar");
+        assert!(String::from_utf8_lossy(&output.stdout).contains("hola"));
+    }
+
+    #[test]
+    fn exec_reports_a_missing_binary_clearly() {
+        let error = exec(Path::new("no-existe-este-binario-xyz"), ["-v"]).expect_err("debe fallar");
+        assert!(error.to_string().contains("no se pudo ejecutar"));
+    }
+
+    #[test]
+    fn tail_keeps_the_end_of_a_long_log() {
+        let text = "x".repeat(100);
+        assert_eq!(tail(&text, 10), "x".repeat(10));
+        assert_eq!(tail("corto", 10), "corto");
+    }
+
+    #[test]
+    fn tail_respects_utf8_boundaries() {
+        let text = "áéíóúáéíóú";
+        let kept = tail(text, 3);
+        assert_eq!(kept, "íóú");
+        assert_eq!(kept.chars().count(), 3, "no debe partir un carácter");
     }
 
     #[test]

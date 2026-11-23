@@ -5,6 +5,13 @@ edition = "2024"
 description = "Minimalist open-source desktop app that turns long videos into vertical short clips"
 rust-version = "1.88"
 
+# El binario vive en `bin/main.rs` a propósito (librería en `src/`), pero Cargo
+# solo autodescubre `src/main.rs` y `src/bin/`. Sin esta sección `cargo run`
+# falla con "a bin target must be available".
+[[bin]]
+name = "freereels"
+path = "bin/main.rs"
+
 [dependencies]
 # feature "tokio": iced ejecuta las `Task` sobre un runtime de tokio.
 # Sin ella usa un thread pool común y `reqwest` / `tokio::time::sleep`
@@ -22,6 +29,17 @@ keyring = { version = "3", features = [
 ] }
 reqwest = { version = "0.12", features = ["json", "multipart"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "fs"] }
+
+# TempDir para el `.ass` temporal del render: se libera solo aunque ffmpeg
+# falle a mitad de camino.
+tempfile = "3"
+# Selector de archivos nativo (Finder / Explorer / diálogo de Linux).
+rfd = "0.17.2"
+# OAuth de "Sign in with ChatGPT": PKCE + azar + parseo de URLs.
+sha2 = "0.11.1"
+base64 = "0.23.1"
+getrandom = "0.2"
+url = "2"
 
 [dev-dependencies]
 tract-onnx = "0.23"

@@ -9,8 +9,14 @@
 //! fallar: no queremos que la suite roja en una máquina sin ffmpeg diga
 //! "el código está roto" cuando lo que falta es una herramienta.
 
-use freereels::render::{OUT_H, OUT_W, centered_crop, scale_then_crop};
+use freereels::ffmpeg::VideoInfo;
+use freereels::model::{Segment, Word};
+use freereels::pipeline::{Pipeline, Progress, RunMetadata};
+use freereels::render::{
+    OUT_H, OUT_W, RenderRequest, build_filter_chain, centered_crop, render_clip, scale_then_crop,
+};
 use freereels::subtitle::{CaptionStyle, build_ass, build_cues};
+use freereels::transcribe::Fixture;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -94,32 +100,74 @@ fn probe_dimensions(ffmpeg: &Path, file: &Path) -> (u32, u32) {
         .expect("dimensiones en la salida de ffmpeg")
 }
 
-/// Video sintético horizontal 320x240 con la resolución pedida.
+/// Video sintético horizontal con la resolución pedida.
 fn make_source(ffmpeg: &Path, dir: &Path, w: u32, h: u32) -> PathBuf {
-    let file = dir.join(format!("src-{w}x{h}.mp4"));
-    run_ffmpeg(
-        ffmpeg,
-        &[
-            "-y".into(),
+    make_source_with(ffmpeg, dir, w, h, 2.0, true)
+}
+
+/// Video sintético con duración y audio configurables. `audio = false` prueba
+/// el caso que rompe renders: un video mudo.
+fn make_source_with(ffmpeg: &Path, dir: &Path, w: u32, h: u32, secs: f64, audio: bool) -> PathBuf {
+    let file = dir.join(format!(
+        "src-{w}x{h}-{secs}s-{}.mp4",
+        if audio { "audio" } else { "mudo" }
+    ));
+    let mut args: Vec<String> = vec![
+        "-y".into(),
+        "-f".into(),
+        "lavfi".into(),
+        "-i".into(),
+        format!("testsrc=size={w}x{h}:rate=10:duration={secs}"),
+    ];
+    if audio {
+        args.extend([
             "-f".into(),
             "lavfi".into(),
             "-i".into(),
-            format!("testsrc=size={w}x{h}:rate=10:duration=2"),
-            "-f".into(),
-            "lavfi".into(),
-            "-i".into(),
-            "sine=frequency=440:duration=2".into(),
-            "-c:v".into(),
-            "libx264".into(),
-            "-pix_fmt".into(),
-            "yuv420p".into(),
-            "-c:a".into(),
-            "aac".into(),
-            "-shortest".into(),
-            file.to_str().unwrap().into(),
-        ],
-    );
+            format!("sine=frequency=440:duration={secs}"),
+        ]);
+    }
+    args.extend([
+        "-c:v".into(),
+        "libx264".into(),
+        "-pix_fmt".into(),
+        "yuv420p".into(),
+    ]);
+    if audio {
+        args.extend(["-c:a".into(), "aac".into(), "-shortest".into()]);
+    }
+    args.push(file.to_str().unwrap().into());
+    run_ffmpeg(ffmpeg, &args);
     file
+}
+
+/// Metadata real del archivo (dimensiones, duración, audio) parseada por la
+/// **misma** función que usa la app.
+fn probe_media(ffmpeg: &Path, file: &Path) -> VideoInfo {
+    let out = Command::new(ffmpeg)
+        .args(["-hide_banner", "-i"])
+        .arg(file)
+        .output()
+        .expect("ffmpeg -i");
+    let log = String::from_utf8_lossy(&out.stderr);
+    freereels::ffmpeg::parse_video_info(&log)
+        .unwrap_or_else(|| panic!("no se pudo parsear la metadata de {file:?}:\n{log}"))
+}
+
+/// Cuenta píxeles claros en un frame. Sobre una fuente negra, eso es
+/// exactamente "hay subtítulos dibujados".
+fn bright_pixels(ffmpeg: &Path, file: &Path, at: &str) -> usize {
+    let out = Command::new(ffmpeg)
+        .args(["-hide_banner", "-loglevel", "error", "-ss", at, "-i"])
+        .arg(file)
+        .args(["-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
+        .output()
+        .expect("extraer frame");
+    assert!(out.status.success(), "no se pudo extraer el frame");
+    out.stdout
+        .chunks_exact(3)
+        .filter(|pixel| pixel[0] > 40 || pixel[1] > 40 || pixel[2] > 40)
+        .count()
 }
 
 #[test]
@@ -225,6 +273,383 @@ fn ass_subtitles_are_burned_into_the_clip() {
     );
     assert!(out.is_file());
     assert!(std::fs::metadata(&out).unwrap().len() > 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `render_clip` completo: geometría 1080×1920, audio presente y un segmento
+/// que excede la duración del video recortado en vez de fallar (T4 + T5).
+#[test]
+fn render_clip_produces_1080x1920_with_audio_and_clamps_the_segment() {
+    let Some(ffmpeg) = have_ffmpeg() else {
+        eprintln!("SKIP: ffmpeg no disponible");
+        return;
+    };
+    if !have_ass(&ffmpeg) {
+        eprintln!("SKIP: el ffmpeg no trae libass (filtro `ass`)");
+        return;
+    }
+    let dir = workdir("render-clip");
+    let src = make_source(&ffmpeg, &dir, 1280, 720);
+    let words = vec![
+        Word {
+            text: "hola".into(),
+            start_ms: 100,
+            end_ms: 900,
+        },
+        Word {
+            text: "mundo".into(),
+            start_ms: 900,
+            end_ms: 1_800,
+        },
+    ];
+    // Pedimos 10 s de un video de 2 s: tiene que recortar, no fallar.
+    let segment = Segment {
+        start_ms: 0,
+        end_ms: 10_000,
+        title: "Prueba".into(),
+        reason: "test".into(),
+    };
+    let out = dir.join("clips").join("01-prueba.mp4");
+    let style = CaptionStyle::default();
+
+    let receipt = render_clip(
+        &ffmpeg,
+        &RenderRequest {
+            source: &src,
+            segment: &segment,
+            words: &words,
+            out: &out,
+            style: &style,
+        },
+    )
+    .expect("el render debe funcionar");
+
+    assert_eq!((receipt.width, receipt.height), (OUT_W, OUT_H));
+    assert_eq!(receipt.start_ms, 0);
+    assert_eq!(
+        receipt.end_ms, 2_000,
+        "el segmento debe recortarse al video"
+    );
+    assert!(receipt.had_audio);
+    assert!(
+        (receipt.duration_secs - 2.0).abs() < 0.3,
+        "duración del recibo: {}",
+        receipt.duration_secs
+    );
+
+    // Y lo que realmente quedó en disco, medido aparte del recibo.
+    let info = probe_media(&ffmpeg, &out);
+    assert_eq!((info.width, info.height), (OUT_W, OUT_H));
+    assert!(info.has_audio, "el clip debe conservar el audio");
+    assert!(
+        (info.duration_secs - 2.0).abs() < 0.3,
+        "duración del archivo: {}",
+        info.duration_secs
+    );
+    assert!(std::fs::metadata(&out).unwrap().len() > 0);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Un video sin audio es un caso válido, no un error: `-map 0:a?` debe hacer
+/// su trabajo.
+#[test]
+fn render_clip_works_on_a_silent_video() {
+    let Some(ffmpeg) = have_ffmpeg() else {
+        eprintln!("SKIP: ffmpeg no disponible");
+        return;
+    };
+    if !have_ass(&ffmpeg) {
+        eprintln!("SKIP: el ffmpeg no trae libass (filtro `ass`)");
+        return;
+    }
+    let dir = workdir("render-mudo");
+    let src = make_source_with(&ffmpeg, &dir, 320, 240, 1.5, false);
+    let words: Vec<Word> = Vec::new();
+    let segment = Segment {
+        start_ms: 0,
+        end_ms: 1_500,
+        title: "Mudo".into(),
+        reason: "test".into(),
+    };
+    let out = dir.join("mudo.mp4");
+
+    let receipt = render_clip(
+        &ffmpeg,
+        &RenderRequest {
+            source: &src,
+            segment: &segment,
+            words: &words,
+            out: &out,
+            style: &CaptionStyle::default(),
+        },
+    )
+    .expect("un video mudo no debe romper el render");
+
+    assert_eq!((receipt.width, receipt.height), (OUT_W, OUT_H));
+    assert!(!receipt.had_audio, "el clip debe seguir sin audio");
+    assert!(!probe_media(&ffmpeg, &out).has_audio);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn ass_filter_survives_colons_and_spaces_in_the_path() {
+    // El filtro `ass=` pasa por el parser del filtergraph: un `:` o un `,` en
+    // la ruta del `.ass` lo rompe si no se escapa. En Unix esos caracteres son
+    // legales en un nombre de archivo, así que se puede probar de verdad.
+    let Some(ffmpeg) = have_ffmpeg() else {
+        eprintln!("SKIP: ffmpeg no disponible");
+        return;
+    };
+    if !have_ass(&ffmpeg) {
+        eprintln!("SKIP: el ffmpeg no trae libass (filtro `ass`)");
+        return;
+    }
+    let dir = workdir("escaped-ass");
+    let src = make_source(&ffmpeg, &dir, 320, 240);
+
+    let tricky = dir.join("mi carpeta: rara, [1]; q='x'");
+    std::fs::create_dir_all(&tricky).expect("crear carpeta rara");
+    let ass_file = tricky.join("subs.ass");
+    let cues = build_cues(
+        &[Word {
+            text: "hola".into(),
+            start_ms: 0,
+            end_ms: 1_000,
+        }],
+        0,
+        2_000,
+    );
+    std::fs::write(
+        &ass_file,
+        build_ass(&cues, &CaptionStyle::default(), OUT_W, OUT_H),
+    )
+    .expect("escribir ass");
+
+    let crop = centered_crop(320, 240);
+    let (_, scaled) = scale_then_crop(crop);
+    let filter = build_filter_chain(crop, scaled, Some(&ass_file));
+    let out = dir.join("out.mp4");
+    run_ffmpeg(
+        &ffmpeg,
+        &[
+            "-y".into(),
+            "-i".into(),
+            src.to_str().unwrap().into(),
+            "-vf".into(),
+            filter.clone(),
+            "-frames:v".into(),
+            "5".into(),
+            "-c:v".into(),
+            "libx264".into(),
+            out.to_str().unwrap().into(),
+        ],
+    );
+    assert!(out.is_file(), "filtro que falló: {filter}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Antes de subir a AssemblyAI se extrae solo el audio: un video de 2 h pesa
+/// mucho más que el límite de 2.2 GB de `/v2/upload`, el audio no.
+#[test]
+fn audio_extraction_produces_a_small_audio_only_file() {
+    let Some(ffmpeg) = have_ffmpeg() else {
+        eprintln!("SKIP: ffmpeg no disponible");
+        return;
+    };
+    let dir = workdir("audio");
+    let src = make_source_with(&ffmpeg, &dir, 640, 480, 5.0, true);
+    let audio = dir.join("narracion.m4a");
+
+    freereels::ffmpeg::extract_audio(&ffmpeg, &src, &audio).expect("extraer audio");
+
+    assert!(audio.is_file());
+    let out = Command::new(&ffmpeg)
+        .args(["-hide_banner", "-i"])
+        .arg(&audio)
+        .output()
+        .expect("ffmpeg -i");
+    let log = String::from_utf8_lossy(&out.stderr);
+    assert!(log.contains("Audio:"), "el m4a debe tener audio:\n{log}");
+    assert!(
+        !log.contains("Video:"),
+        "el m4a no debe tener video:\n{log}"
+    );
+    assert!(std::fs::metadata(&audio).unwrap().len() < 3_000_000);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// El pipeline completo con un transcriptor de fixture: sin red y sin gastar
+/// una transcripción, pero con ffmpeg real (T6 + T7).
+#[tokio::test]
+async fn pipeline_runs_end_to_end_with_a_fixture_transcriber() {
+    let Some(ffmpeg) = have_ffmpeg() else {
+        eprintln!("SKIP: ffmpeg no disponible");
+        return;
+    };
+    if !have_ass(&ffmpeg) {
+        eprintln!("SKIP: el ffmpeg no trae libass (filtro `ass`)");
+        return;
+    }
+    let dir = workdir("pipeline");
+    let src = make_source_with(&ffmpeg, &dir, 320, 240, 20.0, true);
+
+    // Una sola frase de 18 s: la heurística exige ≥15 s, y así el test no
+    // depende de cómo agrupa párrafos.
+    let words = vec![Word {
+        text: "Una frase de prueba que ocupa casi todo el video.".into(),
+        start_ms: 0,
+        end_ms: 18_000,
+    }];
+    let mut pipeline = Pipeline::new(Box::new(Fixture::new(words.clone())), &ffmpeg);
+    pipeline.max_candidates = 1;
+
+    let out_dir = dir.join("clips");
+    let mut progress: Vec<Progress> = Vec::new();
+
+    // Fase 1: solo analizar. No debe renderizar nada.
+    let prepared = pipeline
+        .prepare(&src, |step| progress.push(step))
+        .await
+        .expect("la preparación debe terminar");
+    assert_eq!(prepared.candidates.len(), 1);
+    assert!(out_dir.read_dir().is_err(), "prepare no escribe clips");
+
+    // Fase 2: renderizar lo elegido (todo, en este caso).
+    let chosen = prepared.candidates.clone();
+    let metadata = pipeline
+        .render(&src, &out_dir, &prepared, &chosen, |step| {
+            progress.push(step)
+        })
+        .await
+        .expect("el render debe terminar");
+
+    assert_eq!(
+        progress,
+        vec![
+            Progress::Transcribing,
+            Progress::Selecting,
+            Progress::Rendering { done: 1, total: 1 },
+            Progress::Finished { clips: 1 },
+        ]
+    );
+
+    assert_eq!(metadata.clips.len(), 1);
+    assert_eq!(metadata.candidates, prepared.candidates);
+    assert_eq!(metadata.transcript, words);
+    assert_eq!(metadata.selector, "heuristic");
+    assert!((metadata.source_duration_secs - 20.0).abs() < 0.5);
+
+    let clip = &metadata.clips[0];
+    let clip_path = PathBuf::from(&clip.path);
+    assert!(clip_path.is_file(), "no existe {}", clip.path);
+    assert_eq!((clip.start_ms, clip.end_ms), (0, 18_000));
+    assert!((clip.duration_secs - 18.0).abs() < 0.5);
+
+    let info = probe_media(&ffmpeg, &clip_path);
+    assert_eq!((info.width, info.height), (OUT_W, OUT_H));
+    assert!(info.has_audio);
+
+    // T7: el JSON en disco se parsea de vuelta a la misma struct.
+    let json = std::fs::read_to_string(RunMetadata::job_path(&out_dir)).expect("leer job.json");
+    let from_disk = RunMetadata::from_json(&json).expect("job.json debe parsear");
+    assert_eq!(from_disk, metadata);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Un clip puede "renderizar bien" (exit 0, 1080×1920) y no mostrar nada: si
+/// libass no encuentra fuente o el `MarginV` queda fuera de cuadro, ffmpeg no
+/// falla. Este test mira **píxeles**: sobre una fuente negra, el texto es la
+/// única fuente de píxeles claros.
+#[test]
+fn subtitles_are_actually_visible_in_the_output() {
+    let Some(ffmpeg) = have_ffmpeg() else {
+        eprintln!("SKIP: ffmpeg no disponible");
+        return;
+    };
+    if !have_ass(&ffmpeg) {
+        eprintln!("SKIP: el ffmpeg no trae libass (filtro `ass`)");
+        return;
+    }
+    let dir = workdir("visible");
+    let src = dir.join("negro.mp4");
+    run_ffmpeg(
+        &ffmpeg,
+        &[
+            "-y".into(),
+            "-f".into(),
+            "lavfi".into(),
+            "-i".into(),
+            "color=c=black:size=320x240:rate=10:duration=2".into(),
+            "-f".into(),
+            "lavfi".into(),
+            "-i".into(),
+            "sine=frequency=440:duration=2".into(),
+            "-c:v".into(),
+            "libx264".into(),
+            "-pix_fmt".into(),
+            "yuv420p".into(),
+            "-c:a".into(),
+            "aac".into(),
+            "-shortest".into(),
+            src.to_str().unwrap().into(),
+        ],
+    );
+
+    let segment = Segment {
+        start_ms: 0,
+        end_ms: 2_000,
+        title: "Visible".into(),
+        reason: "test".into(),
+    };
+    let words = vec![Word {
+        text: "UNO DOS TRES".into(),
+        start_ms: 0,
+        end_ms: 1_800,
+    }];
+    let style = CaptionStyle::default();
+
+    let with_subs = dir.join("con-subs.mp4");
+    render_clip(
+        &ffmpeg,
+        &RenderRequest {
+            source: &src,
+            segment: &segment,
+            words: &words,
+            out: &with_subs,
+            style: &style,
+        },
+    )
+    .expect("render con subtítulos");
+    let visible = bright_pixels(&ffmpeg, &with_subs, "0.5");
+
+    // Control: el mismo render sin palabras no debe tener píxeles claros.
+    let without_subs = dir.join("sin-subs.mp4");
+    render_clip(
+        &ffmpeg,
+        &RenderRequest {
+            source: &src,
+            segment: &segment,
+            words: &[],
+            out: &without_subs,
+            style: &style,
+        },
+    )
+    .expect("render sin subtítulos");
+    let control = bright_pixels(&ffmpeg, &without_subs, "0.5");
+
+    assert!(
+        visible > 200,
+        "los subtítulos no se ven: {visible} píxeles claros (control: {control})"
+    );
+    assert!(
+        control < 20,
+        "el control no debería tener texto: {control} píxeles claros"
+    );
+
     let _ = std::fs::remove_dir_all(&dir);
 }
 

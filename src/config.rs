@@ -6,10 +6,16 @@
 
 use keyring::Entry;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 
 const SERVICE: &str = "freereels";
 const USER_ASSEMBLYAI: &str = "assemblyai";
 const USER_LLM: &str = "llm";
+/// Sesión OAuth de "Sign in with ChatGPT" (JSON: tokens + identidad).
+const USER_CHATGPT_SESSION: &str = "chatgpt";
+/// Identificador estable de este host para el flujo OSS de OpenAI.
+const USER_CHATGPT_HOST: &str = "chatgpt-host";
 
 /// Which LLM provider the user chose for segment selection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -45,6 +51,8 @@ pub struct Settings {
 pub enum SecretId {
     AssemblyAi,
     Llm,
+    ChatGptSession,
+    ChatGptHost,
 }
 
 impl SecretId {
@@ -52,6 +60,8 @@ impl SecretId {
         match self {
             SecretId::AssemblyAi => USER_ASSEMBLYAI,
             SecretId::Llm => USER_LLM,
+            SecretId::ChatGptSession => USER_CHATGPT_SESSION,
+            SecretId::ChatGptHost => USER_CHATGPT_HOST,
         }
     }
 }
@@ -111,9 +121,126 @@ impl SecretStore for Keychain {
     }
 }
 
+/// Nombre del archivo que usa [`FileStore`] dentro del directorio de datos.
+const DEV_SECRETS_FILE: &str = "dev-secrets.json";
+
+/// Almacén local para desarrollo: lo usan las builds de debug por defecto.
+///
+/// macOS identifica cada binario recompilado como una app distinta y vuelve a
+/// pedir la contraseña del llavero cada vez que se lee un secreto. Mientras se
+/// itera, esto cambia el keychain por un archivo con permisos `0600`.
+///
+/// ⚠️ **No es para producción**: las keys quedan en texto plano. El release
+/// usa siempre el keychain.
+#[derive(Debug, Clone)]
+pub struct FileStore {
+    path: PathBuf,
+}
+
+impl FileStore {
+    pub fn at(path: impl Into<PathBuf>) -> Self {
+        Self { path: path.into() }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn read_all(&self) -> Result<HashMap<String, String>, keyring::Error> {
+        match std::fs::read_to_string(&self.path) {
+            Ok(raw) => serde_json::from_str(&raw).map_err(platform_failure),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(HashMap::new()),
+            Err(err) => Err(platform_failure(err)),
+        }
+    }
+
+    fn write_all(&self, map: &HashMap<String, String>) -> Result<(), keyring::Error> {
+        if let Some(parent) = self.path.parent() {
+            std::fs::create_dir_all(parent).map_err(platform_failure)?;
+        }
+        let json = serde_json::to_string_pretty(map).map_err(platform_failure)?;
+        // Se escribe un temporal con los permisos ya puestos y se renombra:
+        // el archivo final nunca llega a existir con permisos amplios.
+        let tmp = self.path.with_extension("tmp");
+        std::fs::write(&tmp, json).map_err(platform_failure)?;
+        restrict_to_owner(&tmp)?;
+        std::fs::rename(&tmp, &self.path).map_err(platform_failure)?;
+        Ok(())
+    }
+}
+
+impl SecretStore for FileStore {
+    fn get(&self, id: SecretId) -> Result<Option<String>, keyring::Error> {
+        Ok(self.read_all()?.get(id.as_str()).cloned())
+    }
+
+    fn set(&self, id: SecretId, value: &str) -> Result<(), keyring::Error> {
+        let mut map = self.read_all()?;
+        map.insert(id.as_str().to_string(), value.to_string());
+        self.write_all(&map)
+    }
+
+    fn delete(&self, id: SecretId) -> Result<(), keyring::Error> {
+        let mut map = self.read_all()?;
+        map.remove(id.as_str());
+        self.write_all(&map)
+    }
+}
+
+fn platform_failure(err: impl std::error::Error + Send + Sync + 'static) -> keyring::Error {
+    keyring::Error::PlatformFailure(Box::new(err))
+}
+
+fn restrict_to_owner(path: &Path) -> Result<(), keyring::Error> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+            .map_err(platform_failure)?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+/// Qué store usar, separado del entorno para poder testear la decisión.
+#[derive(Debug, PartialEq, Eq)]
+enum StoreChoice {
+    Keychain,
+    File,
+}
+
+fn store_choice(choice: Option<&str>, debug_build: bool) -> StoreChoice {
+    match choice {
+        Some("keychain") => StoreChoice::Keychain,
+        Some("file") => StoreChoice::File,
+        // En debug el binario no tiene una firma estable: macOS lo trata como
+        // una app distinta en cada recompilación y pide la contraseña del
+        // llavero una y otra vez. El archivo local evita ese diálogo.
+        _ if debug_build => StoreChoice::File,
+        _ => StoreChoice::Keychain,
+    }
+}
+
+/// Elige dónde guardar los secretos.
+///
+/// - `FREEREELS_SECRETS=keychain` fuerza el keychain incluso en debug.
+/// - `FREEREELS_SECRETS=file` fuerza el archivo local incluso en release.
+/// - Sin variable: debug usa [`FileStore`] (sin diálogos de macOS) y release
+///   usa siempre el keychain del SO.
+pub fn secret_store() -> Box<dyn SecretStore> {
+    let forced = std::env::var("FREEREELS_SECRETS").ok();
+    match store_choice(forced.as_deref(), cfg!(debug_assertions)) {
+        StoreChoice::File => Box::new(FileStore::at(
+            crate::paths::data_dir().join(DEV_SECRETS_FILE),
+        )),
+        StoreChoice::Keychain => Box::new(Keychain),
+    }
+}
+
 /// Store en memoria: solo para tests. No persiste nada entre procesos.
 #[derive(Debug, Default)]
-pub struct MemoryStore(std::sync::Mutex<std::collections::HashMap<&'static str, String>>);
+pub struct MemoryStore(std::sync::Mutex<HashMap<&'static str, String>>);
 
 impl MemoryStore {
     pub fn new() -> Self {
@@ -153,20 +280,38 @@ impl SecretStore for MemoryStore {
 
 /// AssemblyAI API key (transcription).
 pub fn get_assemblyai_key() -> Result<Option<String>, keyring::Error> {
-    Keychain.get(SecretId::AssemblyAi)
+    secret_store().get(SecretId::AssemblyAi)
 }
 
 pub fn set_assemblyai_key(value: &str) -> Result<(), keyring::Error> {
-    Keychain.set(SecretId::AssemblyAi, value)
+    secret_store().set(SecretId::AssemblyAi, value)
 }
 
 /// LLM API key (segment selection). Not needed for Ollama (local).
 pub fn get_llm_key() -> Result<Option<String>, keyring::Error> {
-    Keychain.get(SecretId::Llm)
+    secret_store().get(SecretId::Llm)
 }
 
 pub fn set_llm_key(value: &str) -> Result<(), keyring::Error> {
-    Keychain.set(SecretId::Llm, value)
+    secret_store().set(SecretId::Llm, value)
+}
+
+/// Sesión de ChatGPT (JSON serializado): tokens e identidad.
+pub fn get_chatgpt_session() -> Result<Option<String>, keyring::Error> {
+    secret_store().get(SecretId::ChatGptSession)
+}
+
+pub fn set_chatgpt_session(value: &str) -> Result<(), keyring::Error> {
+    secret_store().set(SecretId::ChatGptSession, value)
+}
+
+/// ID estable de este host (`urn:uuid:...`), requerido por el flujo OSS.
+pub fn get_chatgpt_host() -> Result<Option<String>, keyring::Error> {
+    secret_store().get(SecretId::ChatGptHost)
+}
+
+pub fn set_chatgpt_host(value: &str) -> Result<(), keyring::Error> {
+    secret_store().set(SecretId::ChatGptHost, value)
 }
 
 #[cfg(test)]
@@ -198,5 +343,59 @@ mod tests {
         // El id es la *dirección* del secreto, no el secreto: se puede loguear.
         assert_eq!(SecretId::AssemblyAi.to_string(), "assemblyai");
         assert_eq!(SecretId::Llm.to_string(), "llm");
+        assert_eq!(SecretId::ChatGptSession.to_string(), "chatgpt");
+        assert_eq!(SecretId::ChatGptHost.to_string(), "chatgpt-host");
+    }
+
+    #[test]
+    fn store_choice_defaults_to_file_in_debug_and_keychain_in_release() {
+        // Debug: sin firma estable, el llavero pediría la contraseña siempre.
+        assert_eq!(store_choice(None, true), StoreChoice::File);
+        // Release: el almacén seguro del SO, siempre.
+        assert_eq!(store_choice(None, false), StoreChoice::Keychain);
+        // Las variables de entorno mandan en ambos sentidos.
+        assert_eq!(store_choice(Some("keychain"), true), StoreChoice::Keychain);
+        assert_eq!(store_choice(Some("file"), false), StoreChoice::File);
+        // Un valor desconocido no rompe: se usa el default de la build.
+        assert_eq!(store_choice(Some("otro"), true), StoreChoice::File);
+        assert_eq!(store_choice(Some("otro"), false), StoreChoice::Keychain);
+    }
+
+    #[test]
+    fn file_store_roundtrips_and_survives_a_new_instance() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FileStore::at(dir.path().join("dev-secrets.json"));
+
+        assert!(store.get(SecretId::AssemblyAi).unwrap().is_none());
+        store.set(SecretId::AssemblyAi, "sk-test").unwrap();
+
+        // Otra instancia = otro proceso leyendo el mismo archivo.
+        let reopened = FileStore::at(store.path());
+        assert_eq!(
+            reopened.get(SecretId::AssemblyAi).unwrap().as_deref(),
+            Some("sk-test")
+        );
+        // Los secretos son independientes.
+        assert!(reopened.get(SecretId::Llm).unwrap().is_none());
+
+        reopened.delete(SecretId::AssemblyAi).unwrap();
+        assert!(reopened.get(SecretId::AssemblyAi).unwrap().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_store_keeps_the_file_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = FileStore::at(dir.path().join("dev-secrets.json"));
+        store.set(SecretId::AssemblyAi, "sk-test").unwrap();
+
+        let mode = std::fs::metadata(store.path())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "el archivo quedó con permisos {mode:o}");
     }
 }

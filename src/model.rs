@@ -10,7 +10,7 @@ pub enum SourceKind {
 }
 
 /// One transcript word with timing.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Word {
     pub text: String,
     /// AssemblyAI returns these as `start`/`end` (milliseconds).
@@ -21,7 +21,7 @@ pub struct Word {
 }
 
 /// A candidate segment selected from the transcript.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Segment {
     pub start_ms: u64,
     pub end_ms: u64,
@@ -30,12 +30,14 @@ pub struct Segment {
 }
 
 /// A generated clip on disk.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Clip {
     pub path: String,
     pub start_ms: u64,
     pub end_ms: u64,
     pub title: String,
+    /// Duración real del archivo, medida con ffmpeg (no la pedida).
+    pub duration_secs: f64,
 }
 
 /// Lifecycle of a processing job.
