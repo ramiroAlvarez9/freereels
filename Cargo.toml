@@ -10,7 +10,13 @@ iced = "0.14"
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-keyring = "3"
+# Sin features explícitas keyring compila el store `mock` (sin persistencia) en
+# macOS y Windows: las keys se "guardan" en memoria y se pierden al instante.
+keyring = { version = "3", features = [
+    "apple-native",
+    "windows-native",
+    "linux-native-sync-persistent",
+] }
 reqwest = { version = "0.12", features = ["json", "multipart"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "fs"] }
 
