@@ -16,7 +16,7 @@ path = "bin/main.rs"
 # feature "tokio": iced ejecuta las `Task` sobre un runtime de tokio.
 # Sin ella usa un thread pool común y `reqwest` / `tokio::time::sleep`
 # panickean con "no reactor running" al transcribir desde la UI.
-iced = { version = "0.14", features = ["tokio"] }
+iced = { version = "0.14", features = ["tokio", "svg"] }
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

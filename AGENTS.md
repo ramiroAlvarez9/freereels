@@ -17,14 +17,46 @@ paquetes de transiciones, marketplace de templates de subtítulos, servidor MCP,
 app iOS, modo multi-usuario con servidor. Si una feature requiere un servidor o
 un segundo proceso, está fuera de alcance.
 
+## Sistema de diseño (obligatorio para UI)
+
+La fuente de verdad visual es
+[`docs/design/freereels-system-design/`](docs/design/freereels-system-design/).
+Antes de diseñar o implementar cualquier pantalla, componente o cambio de
+estilo, leé:
+
+1. `free-reels-handoff.md` — tokens, inventario de componentes, mapeo a iced,
+   licencias y limitaciones.
+2. `free-reels-canvas.html` — el canvas de la **Ruta A «Calma tonal»**, que es
+   la referencia visual de la app.
+3. `DESIGN-MANIFEST.json` y `free-reels-rutas-ab.html` — pantallas, estados y
+   rutas alternativas.
+
+Reglas:
+
+- **Toda la UI usa ese sistema.** No inventes otro, no copies la UI de otra app
+  y no introduzcas colores, tipografías, espaciados o radios por fuera de los
+  tokens.
+- Es **Apple HIG dark-first**: superficies sólidas, un solo accent y nada de
+  blur, vibrancy ni Liquid Glass. En iced se implementa con `Theme::custom` +
+  style functions.
+- Fuentes **Inter** y **JetBrains Mono** (OFL); iconos **Lucide** (ISC). SF Pro
+  y SF Symbols solo en mockups, nunca embebidos en el binario.
+- Si un detalle del mockup no se puede implementar 1:1 en iced, documentá la
+  desviación y conservá jerarquía, estados y accesibilidad.
+- Si el handoff y el canvas discrepan, mandan los tokens del handoff y el
+  layout/estados del canvas.
+- `brujula-producto.html` es un tablero de exploración en claro, no la UI de
+  producto; la referencia de la app es `free-reels-canvas.html`.
+
 ## Stack tecnológico
 
 - **Rust** (edition 2024) — binario nativo único, multiplataforma (Windows / macOS / Linux).
 - **iced 0.14** — framework de UI (arquitectura Elm: State / Message / view / update).
   Elegido sobre egui (decisión: se prefirió arquitectura retained) y Slint (licencia GPL).
-- **ffmpeg** vía [`ffmpeg-sidecar`](https://docs.rs/crate/ffmpeg-sidecar/latest) — crop a 9:16,
-  quemar subtítulos, encode. Descarga el binario correcto por plataforma en el primer arranque.
-- **yt-dlp** vía el crate [`yt-dlp`](https://github.com/boul2gom/yt-dlp) — descarga desde YouTube/URLs; auto-instala yt-dlp + deps.
+- **ffmpeg** del sistema, `FREEREELS_FFMPEG` o `paths::tools_dir()` — crop a 9:16,
+  quemar subtítulos, encode. El doctor verifica `libass` + `libx264`. La
+  auto-descarga (`ffmpeg-sidecar`) es empaquetado pendiente, no está implementada.
+- **yt-dlp** vía el crate [`yt-dlp`](https://github.com/boul2gom/yt-dlp) — descarga desde YouTube/URLs. **Diferido**: todavía no está cableado.
 - **reqwest** — cliente HTTP para AssemblyAI y las APIs de LLM.
 - **keyring** — en release guarda las API keys en el keychain del SO (Keychain de macOS / Credential Manager / Secret Service), nunca en texto plano. En debug se usa un archivo local 0600 para evitar los diálogos del llavero.
 - **tokio** — runtime async + cola de jobs en background.
@@ -71,6 +103,7 @@ src/pipeline.rs       # preparar candidatos → render de los elegidos → job.j
 src/chatgpt.rs        # Sign in with ChatGPT (OAuth/PKCE) + Responses API
 src/app.rs            # estado iced: setup, análisis, candidatos, progreso, clips
 bin/main.rs           # UI iced: view y wiring de Tasks
+docs/design/freereels-system-design/  # SD visual obligatorio (Apple HIG, Ruta A)
 tests/                # integración con ffmpeg real y fixtures
 assets/models/        # YuNet (ONNX, MIT) para el crop por cara
 examples/             # spikes, no forman parte del producto
@@ -142,9 +175,12 @@ el parseo del transporte.
 ## Cómo compilar y correr
 
 ```bash
-cargo run              # debug (corre bin/main.rs)
-cargo build --release  # release
+cargo run              # debug (corre bin/main.rs; usa dev-secrets.json 0600, sin diálogos de keychain)
+bacon run-long         # live-reload en dev: recompila y reinicia la ventana al guardar un .rs
+cargo build --release  # release (usa el keychain del SO)
 ```
+
+En macOS, `ffmpeg::resolve` prioriza automáticamente `ffmpeg-full` de Homebrew (`/opt/homebrew/opt/ffmpeg-full/bin` y `/usr/local/opt/ffmpeg-full/bin`) antes del `PATH`, porque la fórmula estándar `ffmpeg` de Homebrew no incluye `libass`.
 
 ## Portabilidad
 
@@ -167,6 +203,10 @@ Objetivo: Windows y macOS. Convenciones obligatorias:
 - Rust: indentación de 4 espacios, `snake_case`, type hints donde sea práctico.
 - Módulos chicos y de una sola responsabilidad; un cambio lógico por commit.
 - No agregar una dependencia sin necesidad concreta (el minimalismo es una feature).
+- **UI:** cualquier cambio en `bin/main.rs` (o en un widget) que afecte la
+  interfaz se hace contra el sistema de
+  `docs/design/freereels-system-design/`. Leé `free-reels-handoff.md` antes de
+  tocar la vista; no agregues un design system paralelo.
 
 ## Estado actual / hoja de ruta
 
@@ -193,8 +233,10 @@ Resumen:
 - [ ] Después: `face.rs` (crop por cara con YuNet), `download.rs` (yt-dlp),
       CI matrix, empaquetado.
 
-**Objetivo inmediato:** prototipo rústico funcional (archivo local → AssemblyAI →
-heurística → ffmpeg → clips). YouTube, LLM y UI pulida se agregan después.
+**Objetivo inmediato:** cerrar el MVP (verificación real con key, T10/T11 de
+[`docs/MVP.md`](docs/MVP.md)). La UI se implementa contra el SD de
+`docs/design/freereels-system-design/`; YouTube, caras, CI y empaquetado quedan
+después.
 
 ## Licencia
 

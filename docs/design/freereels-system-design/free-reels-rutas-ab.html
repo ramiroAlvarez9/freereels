@@ -1,0 +1,605 @@
+<!DOCTYPE html>
+<html lang="es-AR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FreeReels — Rutas visuales A/B</title>
+<style>
+/* ─────────────────────────────────────────────────────────────────
+ * Canvas de comparación (superficie de revisión, no es el artifact)
+ * ───────────────────────────────────────────────────────────────── */
+:root{
+  --canvas:#ececf0;
+  --canvas-fg:#1d1d1f;
+  --canvas-muted:#6e6e73;
+  --canvas-line:#d8d8de;
+
+  /* ── FreeReels · HIG dark (brief §7) ─────────────────────────── */
+  --bg:#1e1e1e;          /* ventana */
+  --surface:#282828;      /* fondo secundario / panel */
+  --surface-2:#2c2c2e;    /* elevado / tarjeta */
+  --surface-3:#333337;    /* hover */
+  --sep:#3a3a3c;          /* separador / borde */
+  --sep-strong:#4b4b4e;
+  --fg:#f5f5f7;           /* label */
+  --fg-2:#a1a1a6;         /* secondary label */
+  --muted:#86868b;        /* tertiary */
+  --muted-2:#6e6e73;
+  --accent:#0a84ff;
+  --accent-on:#ffffff;
+  --accent-soft:rgba(10,132,255,.16);
+  --accent-soft-2:rgba(10,132,255,.26);
+  --success:#30d158;
+  --warning:#ffd60a;
+  --danger:#ff453a;
+  --accent-hover:#1a8cff;
+  --ease:cubic-bezier(.28,0,.22,1);
+  --focus-ring:0 0 0 3px rgba(10,132,255,.5);
+  --tl-close:#ff5f57;
+  --tl-min:#febc2e;
+  --tl-zoom:#28c840;
+
+  --font-body:-apple-system,BlinkMacSystemFont,"SF Pro Text","Segoe UI",Inter,Roboto,"Helvetica Neue",Arial,sans-serif;
+  --font-display:-apple-system,BlinkMacSystemFont,"SF Pro Display","Segoe UI",Inter,Roboto,"Helvetica Neue",Arial,sans-serif;
+  --font-mono:ui-monospace,"SF Mono","JetBrains Mono",Menlo,Monaco,Consolas,monospace;
+
+  --scale:0.72;
+}
+
+*{box-sizing:border-box}
+html,body{margin:0;padding:0}
+body{
+  font-family:var(--font-body);
+  background:var(--canvas);
+  color:var(--canvas-fg);
+  -webkit-font-smoothing:antialiased;
+  text-rendering:optimizeLegibility;
+}
+
+/* ── encabezado del canvas ─────────────────────────────────────── */
+.cmp-head{
+  max-width:1320px;
+  margin:0 auto;
+  padding:36px 28px 12px;
+}
+.cmp-eyebrow{
+  font-size:13px;
+  font-weight:600;
+  letter-spacing:.08em;
+  text-transform:uppercase;
+  color:var(--canvas-muted);
+  margin:0 0 8px;
+}
+.cmp-title{
+  font-family:var(--font-display);
+  font-size:34px;
+  font-weight:600;
+  letter-spacing:-.02em;
+  line-height:1.08;
+  margin:0 0 8px;
+}
+.cmp-sub{
+  font-size:15px;
+  line-height:1.5;
+  color:var(--canvas-muted);
+  margin:0;
+  max-width:60ch;
+}
+
+.reco{
+  max-width:1320px;
+  margin:16px auto 0;
+  padding:0 28px;
+}
+.reco-inner{
+  display:flex;
+  gap:12px;
+  align-items:center;
+  background:rgba(10,132,255,.08);
+  border:1px solid rgba(10,132,255,.25);
+  border-radius:10px;
+  padding:14px 16px;
+}
+.reco-tag{
+  flex:none;
+  font-size:12px;
+  font-weight:600;
+  letter-spacing:.02em;
+  color:var(--accent);
+  background:rgba(10,132,255,.14);
+  border-radius:6px;
+  padding:3px 8px;
+}
+.reco-text{font-size:14px;line-height:1.45;color:var(--canvas-fg)}
+.reco-text b{font-weight:600}
+
+/* ── zona de artboards (scroll horizontal) ─────────────────────── */
+.cmp-scroll{
+  overflow-x:auto;
+  padding:20px 28px 40px;
+  scroll-snap-type:x proximity;
+}
+.cmp-row{
+  display:flex;
+  gap:24px;
+  width:max-content;
+  margin:0 auto;
+}
+.route{
+  display:flex;
+  flex-direction:column;
+  gap:12px;
+  scroll-snap-align:start;
+}
+.route-head{
+  display:flex;
+  align-items:baseline;
+  gap:10px;
+  padding:0 2px;
+}
+.route-name{
+  font-family:var(--font-display);
+  font-size:19px;
+  font-weight:600;
+  letter-spacing:-.01em;
+}
+.route-sub{
+  font-size:13px;
+  color:var(--canvas-muted);
+}
+.route .reco-tag{font-size:11px;padding:2px 7px}
+
+.artboard-scale{
+  position:relative;
+  width:calc(1280px * var(--scale));
+  height:calc(860px * var(--scale));
+}
+.artboard{
+  position:absolute;
+  top:0;left:0;
+  width:1280px;
+  height:860px;
+  transform:scale(var(--scale));
+  transform-origin:top left;
+  border-radius:12px;
+  box-shadow:0 1px 2px rgba(0,0,0,.06),0 18px 48px rgba(0,0,0,.22);
+  overflow:hidden;
+  display:flex;
+  flex-direction:column;
+  background:var(--bg);
+  color:var(--fg);
+  font-family:var(--font-body);
+}
+
+.route-notes{
+  width:calc(1280px * var(--scale));
+  display:flex;
+  flex-direction:column;
+  gap:5px;
+  padding:2px;
+}
+.route-notes li{
+  list-style:none;
+  font-size:13px;
+  line-height:1.4;
+  color:var(--canvas-muted);
+  padding-left:16px;
+  position:relative;
+}
+.route-notes li::before{
+  content:"";
+  position:absolute;
+  left:0;top:7px;
+  width:6px;height:6px;
+  border-radius:50%;
+  background:var(--accent);
+}
+.route-notes li b{color:var(--canvas-fg);font-weight:600}
+
+.hint{
+  text-align:center;
+  font-size:12px;
+  color:var(--canvas-muted);
+  padding:2px 28px 0;
+}
+.hint span{opacity:.7}
+
+/* ═══════════════════════════════════════════════════════════════
+   ARTBOARD · estructura compartida (ventana macOS dark)
+   ═══════════════════════════════════════════════════════════════ */
+.titlebar{
+  height:38px;flex:none;
+  display:flex;align-items:center;
+  gap:8px;
+  padding:0 16px;
+  background:var(--surface);
+  border-bottom:1px solid var(--sep);
+}
+.tlights{display:flex;gap:8px}
+.tlights i{width:12px;height:12px;border-radius:50%}
+.tlights i:nth-child(1){background:var(--tl-close)}
+.tlights i:nth-child(2){background:var(--tl-min)}
+.tlights i:nth-child(3){background:var(--tl-zoom)}
+.titlebar .win-title{
+  flex:1;text-align:center;
+  font-size:13px;font-weight:600;color:var(--fg-2);
+  letter-spacing:.01em;
+}
+.titlebar .win-side{width:52px}
+
+.toolbar{
+  height:46px;flex:none;
+  display:flex;align-items:center;gap:12px;
+  padding:0 16px;
+}
+.toolbar .brand{font-size:13px;font-weight:600;letter-spacing:.01em}
+.toolbar .crumb{font-size:13px;color:var(--muted)}
+.toolbar .crumb b{color:var(--fg);font-weight:500}
+.toolbar .spacer{flex:1}
+.toolbar .status{
+  display:inline-flex;align-items:center;gap:6px;
+  font-size:12px;color:var(--fg-2);letter-spacing:.01em;
+}
+.dot{width:8px;height:8px;border-radius:50%;flex:none}
+.dot.ok{background:var(--success)}
+.dot.warn{background:var(--warning)}
+.dot.err{background:var(--danger)}
+
+.body{flex:1;display:flex;min-height:0}
+
+/* sidebar */
+.sidebar{
+  width:216px;flex:none;
+  display:flex;flex-direction:column;
+  padding:14px 10px;
+  gap:2px;
+}
+.steps-label{
+  font-size:11px;font-weight:600;letter-spacing:.08em;text-transform:uppercase;
+  color:var(--muted-2);padding:0 8px 8px;
+}
+.step{
+  display:flex;align-items:center;gap:9px;
+  min-height:32px;border-radius:7px;
+  padding:0 9px;
+  font-size:13px;color:var(--fg-2);
+  letter-spacing:.01em;
+}
+.step .n{font-family:var(--font-mono);font-size:11px;color:var(--muted-2)}
+.step .step-txt{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.step .sub{display:block;font-size:11px;color:var(--muted-2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.step .badge{
+  flex:none;font-size:11px;font-family:var(--font-mono);
+  color:var(--fg-2);background:var(--surface-3);border-radius:5px;padding:1px 6px;
+}
+.step .ok-mark{flex:none;color:var(--success);display:grid;place-items:center}
+.step.done .step-txt{color:var(--fg-2)}
+
+/* content */
+.content{flex:1;display:flex;flex-direction:column;min-width:0}
+.content-head{
+  flex:none;display:flex;align-items:flex-end;justify-content:space-between;
+  padding:18px 20px 12px;gap:16px;
+}
+.ch-title{font-family:var(--font-display);font-size:22px;font-weight:600;letter-spacing:-.01em;line-height:1.1}
+.ch-sub{font-size:13px;color:var(--muted);margin-top:3px}
+.ch-actions{display:flex;align-items:center;gap:14px;flex:none}
+.text-btn{
+  background:none;border:none;cursor:pointer;
+  font-family:var(--font-body);font-size:13px;color:var(--accent);
+  letter-spacing:.01em;padding:4px 2px;border-radius:5px;
+}
+.text-btn:hover{text-decoration:underline}
+.text-btn:focus-visible{outline:none;box-shadow:var(--focus-ring)}
+
+/* lista */
+.list{flex:1;overflow-y:auto;min-height:0;padding:0 10px 6px}
+.colhead{display:grid;align-items:center;gap:0;padding:0 12px 8px;font-size:11px;font-weight:600;letter-spacing:.06em;text-transform:uppercase;color:var(--muted-2)}
+.row{display:grid;align-items:center;gap:0;padding:0 12px;border-radius:8px}
+.row.is-sel .c-title{color:var(--fg)}
+.c-title{font-size:15px;color:var(--fg-2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding-right:14px}
+.c-range{font-family:var(--font-mono);font-variant-numeric:tabular-nums;font-size:13px;color:var(--fg-2);white-space:nowrap}
+.c-dur{font-family:var(--font-mono);font-variant-numeric:tabular-nums;font-size:12px;color:var(--muted);white-space:nowrap}
+.c-reason{font-size:13px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding-left:14px}
+
+.grid-5{grid-template-columns:30px minmax(0,1.02fr) 150px 56px minmax(0,1.28fr)}
+.row,.colhead{grid-template-columns:30px minmax(0,1.02fr) 150px 56px minmax(0,1.28fr)}
+
+/* checkbox */
+.check{position:relative;width:18px;height:18px;flex:none;cursor:pointer;display:block}
+.check input{position:absolute;inset:0;opacity:0;margin:0;cursor:pointer}
+.check .box{position:absolute;inset:0;border-radius:5px;display:grid;place-items:center;color:var(--accent-on);transition:background .12s var(--ease),border-color .12s}
+.check .box svg{width:11px;height:11px;opacity:0;transform:scale(.6);transition:opacity .12s,transform .12s}
+.check input:checked + .box{background:var(--accent);border-color:var(--accent)}
+.check input:checked + .box svg{opacity:1;transform:scale(1)}
+.check input:focus-visible + .box{box-shadow:var(--focus-ring)}
+.row:hover .check .box{border-color:var(--sep-strong)}
+
+/* footer */
+.content-foot{
+  flex:none;display:flex;align-items:center;justify-content:space-between;
+  padding:12px 20px;
+}
+.foot-count{font-size:13px;color:var(--fg-2)}
+.foot-count b{font-family:var(--font-mono);color:var(--fg);font-weight:500}
+.primary-btn{
+  font-family:var(--font-body);font-size:13px;font-weight:600;letter-spacing:.01em;
+  color:var(--accent-on);background:var(--accent);
+  border:none;border-radius:6px;cursor:pointer;
+  height:30px;padding:0 16px;
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.12);
+  transition:background .12s,transform .06s;
+}
+.primary-btn:hover{background:var(--accent-hover)}
+.primary-btn:active{transform:translateY(1px)}
+.primary-btn:focus-visible{outline:none;box-shadow:var(--focus-ring)}
+.primary-btn:disabled{background:var(--surface-3);color:var(--muted-2);box-shadow:none;cursor:default}
+
+.select-chip{
+  display:inline-flex;align-items:center;gap:7px;
+  font-size:12px;color:var(--fg-2);letter-spacing:.01em;
+  background:var(--surface-2);border-radius:6px;padding:5px 9px;cursor:pointer;
+}
+.select-chip svg{width:10px;height:10px;color:var(--muted)}
+
+/* ─────────────────────────────────────────────────────────────────
+   RUTA A · Calma tonal  (superficies, espaciado, sin bordes de fila)
+   ───────────────────────────────────────────────────────────────── */
+.ra .sidebar{background:var(--surface)}
+.ra .step.active{background:var(--surface-3);color:var(--fg)}
+.ra .step.active .n{color:var(--accent)}
+.ra .step:hover{background:var(--surface-2)}
+.ra .content-head{padding-bottom:16px}
+.ra .colhead{display:none}
+.ra .row{height:46px}
+.ra .row:hover{background:var(--surface-2)}
+.ra .row.is-sel{background:var(--accent-soft)}
+.ra .row.is-sel:hover{background:var(--accent-soft-2)}
+.ra .check .box{border:1.5px solid var(--muted-2)}
+.ra .content-foot{background:transparent;border-top:none}
+.ra .select-chip{background:var(--surface-2)}
+.ra .toolbar{border-bottom:1px solid var(--sep)}
+
+/* ─────────────────────────────────────────────────────────────────
+   RUTA B · Precisión de herramienta  (bordes 1px, denso, mono)
+   ───────────────────────────────────────────────────────────────── */
+.rb .sidebar{background:var(--bg);border-right:1px solid var(--sep)}
+.rb .step.active{background:var(--accent-soft);color:var(--fg)}
+.rb .step.active .n{color:var(--accent)}
+.rb .step:hover{background:var(--surface-2)}
+.rb .content-head{border-bottom:1px solid var(--sep);padding-bottom:12px}
+.rb .colhead{display:grid}
+.rb .row{height:38px;border-bottom:1px solid var(--sep)}
+.rb .row:last-child{border-bottom:none}
+.rb .row:hover{background:var(--surface-2)}
+.rb .row.is-sel{background:var(--accent-soft)}
+.rb .row.is-sel .c-title{font-weight:500}
+.rb .check .box{border:1px solid var(--sep-strong);background:var(--surface-2)}
+.rb .c-title{font-size:14px}
+.rb .c-range{font-size:13px}
+.rb .c-reason{font-size:12px}
+.rb .content-foot{border-top:1px solid var(--sep);background:var(--surface)}
+.rb .select-chip{border:1px solid var(--sep-strong);background:var(--surface-2)}
+.rb .toolbar{border-bottom:1px solid var(--sep)}
+
+@media (max-width:900px){
+  :root{--scale:0.5}
+}
+</style>
+</head>
+<body>
+
+<header class="cmp-head">
+  <p class="cmp-eyebrow">FreeReels · Dirección visual</p>
+  <h1 class="cmp-title">Dos rutas para la misma pantalla</h1>
+  <p class="cmp-sub">Misma pantalla de <b>Candidatos</b> (la principal), dos lenguajes visuales distintos sobre la misma base HIG dark. Artboards a 1280×860, acá escalados para comparar lado a lado.</p>
+</header>
+
+<div class="reco" data-od-id="recomendacion">
+  <div class="reco-inner">
+    <span class="reco-tag">Recomendada</span>
+    <span class="reco-text"><b>Ruta A — Calma tonal.</b> Es la que más se acerca a lo que pedís en §7.1 («la identidad sale de la tipografía, el espaciado y el detalle de los controles»): superficies tonales, menos ruido visual, y el contenido manda. La B es la apuesta por máxima densidad si priorizás velocidad de revisión.</span>
+  </div>
+</div>
+
+<div class="cmp-scroll">
+  <div class="cmp-row">
+
+    <!-- RUTA A -->
+    <section class="route" data-od-id="ruta-a">
+      <div class="route-head">
+        <span class="route-name">Ruta A · Calma tonal</span>
+        <span class="route-sub">superficies y espaciado</span>
+        <span class="reco-tag">Recomendada</span>
+      </div>
+
+      <div class="artboard-scale">
+        <div class="artboard ra" data-od-id="artboard-candidatos-a">
+          <div class="titlebar">
+            <div class="tlights"><i></i><i></i><i></i></div>
+            <span class="win-title">FreeReels</span>
+            <span class="win-side"></span>
+          </div>
+          <div class="toolbar">
+            <span class="brand">FreeReels</span>
+            <span class="crumb">/ <b>Candidatos</b></span>
+            <span class="spacer"></span>
+            <button class="select-chip">Selector · Heurística <svg viewBox="0 0 10 10"><path d="M2 3.5 5 6.5 8 3.5" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+            <span class="status"><span class="dot ok"></span>Listo</span>
+          </div>
+          <div class="body">
+            <aside class="sidebar" data-od-id="sidebar-a">
+              <div class="steps-label">Flujo</div>
+              <div class="step done"><span class="n">1</span><span class="step-txt">Configuración</span><span class="ok-mark"><svg width="12" height="12" viewBox="0 0 12 12"><path d="M2.5 6.4 5 8.7 9.5 3.4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></span></div>
+              <div class="step done"><span class="n">2</span><span class="step-txt">Video<span class="sub">entrevista-fernanda.mp4</span></span><span class="ok-mark"><svg width="12" height="12" viewBox="0 0 12 12"><path d="M2.5 6.4 5 8.7 9.5 3.4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></span></div>
+              <div class="step active"><span class="n">3</span><span class="step-txt">Candidatos</span><span class="badge">20</span></div>
+              <div class="step"><span class="n">4</span><span class="step-txt">Render</span></div>
+              <div class="step"><span class="n">5</span><span class="step-txt">Clips</span></div>
+            </aside>
+            <main class="content">
+              <div class="content-head">
+                <div>
+                  <div class="ch-title">Candidatos</div>
+                  <div class="ch-sub">Elegí los clips que querés renderizar.</div>
+                </div>
+                <div class="ch-actions">
+                  <button class="text-btn" data-role="toggle-all">Deseleccionar todos</button>
+                </div>
+              </div>
+              <div class="list" data-role="list">
+                <div class="colhead grid-5"><span></span><span>Título</span><span>Rango</span><span>Dur.</span><span>Motivo</span></div>
+              </div>
+              <div class="content-foot">
+                <span class="foot-count"><b data-role="count">6</b> de 20 seleccionados</span>
+                <button class="primary-btn" data-role="cta">Generar 6 clips</button>
+              </div>
+            </main>
+          </div>
+        </div>
+      </div>
+
+      <ul class="route-notes">
+        <li><b>Superficies tonales</b> — la jerarquía sale de capas, no de bordes.</li>
+        <li><b>Espaciado amplio</b> — el texto respira; filas de 46 px.</li>
+        <li><b>Accent mínimo</b> — solo selección, foco y la acción principal.</li>
+      </ul>
+    </section>
+
+    <!-- RUTA B -->
+    <section class="route" data-od-id="ruta-b">
+      <div class="route-head">
+        <span class="route-name">Ruta B · Precisión de herramienta</span>
+        <span class="route-sub">bordes y densidad</span>
+      </div>
+
+      <div class="artboard-scale">
+        <div class="artboard rb" data-od-id="artboard-candidatos-b">
+          <div class="titlebar">
+            <div class="tlights"><i></i><i></i><i></i></div>
+            <span class="win-title">FreeReels</span>
+            <span class="win-side"></span>
+          </div>
+          <div class="toolbar">
+            <span class="brand">FreeReels</span>
+            <span class="crumb">/ <b>Candidatos</b></span>
+            <span class="spacer"></span>
+            <button class="select-chip">Selector · Heurística <svg viewBox="0 0 10 10"><path d="M2 3.5 5 6.5 8 3.5" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+            <span class="status"><span class="dot ok"></span>Listo</span>
+          </div>
+          <div class="body">
+            <aside class="sidebar" data-od-id="sidebar-b">
+              <div class="steps-label">Flujo</div>
+              <div class="step done"><span class="n">1</span><span class="step-txt">Configuración</span><span class="ok-mark"><svg width="12" height="12" viewBox="0 0 12 12"><path d="M2.5 6.4 5 8.7 9.5 3.4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></span></div>
+              <div class="step done"><span class="n">2</span><span class="step-txt">Video<span class="sub">entrevista-fernanda.mp4</span></span><span class="ok-mark"><svg width="12" height="12" viewBox="0 0 12 12"><path d="M2.5 6.4 5 8.7 9.5 3.4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></span></div>
+              <div class="step active"><span class="n">3</span><span class="step-txt">Candidatos</span><span class="badge">20</span></div>
+              <div class="step"><span class="n">4</span><span class="step-txt">Render</span></div>
+              <div class="step"><span class="n">5</span><span class="step-txt">Clips</span></div>
+            </aside>
+            <main class="content">
+              <div class="content-head">
+                <div>
+                  <div class="ch-title">Candidatos</div>
+                  <div class="ch-sub">Elegí los clips que querés renderizar.</div>
+                </div>
+                <div class="ch-actions">
+                  <button class="text-btn" data-role="toggle-all">Deseleccionar todos</button>
+                </div>
+              </div>
+              <div class="list" data-role="list">
+                <div class="colhead grid-5"><span></span><span>Título</span><span>Rango</span><span>Dur.</span><span>Motivo</span></div>
+              </div>
+              <div class="content-foot">
+                <span class="foot-count"><b data-role="count">6</b> de 20 seleccionados</span>
+                <button class="primary-btn" data-role="cta">Generar 6 clips</button>
+              </div>
+            </main>
+          </div>
+        </div>
+      </div>
+
+      <ul class="route-notes">
+        <li><b>Contención por bordes</b> — separadores de 1 px entre filas y paneles.</li>
+        <li><b>Más denso</b> — filas de 38 px y encabezados de columna; más filas por pantalla.</li>
+        <li><b>Timecodes protagonistas</b> — SF Mono y numeración tabular más marcada.</li>
+      </ul>
+    </section>
+
+  </div>
+</div>
+
+<p class="hint"><span>← Desplazate para comparar → · Los artboards están a 1280×860; se muestran escalados al 72 %.</span></p>
+
+<script>
+const CANDIDATES = [
+  {t:"Cómo arrancó todo", s:"00:12", e:"00:48", d:"36 s", m:"Presenta el origen de la idea", sel:1},
+  {t:"El primer prototipo en una semana", s:"01:02", e:"01:45", d:"43 s", m:"Anécdota concreta y ágil", sel:1},
+  {t:"Por qué no buscamos inversión", s:"02:11", e:"02:58", d:"47 s", m:"Toma de posición clara", sel:1},
+  {t:"El cliente que nos cambió el rumbo", s:"03:22", e:"04:10", d:"48 s", m:"Giro en la historia", sel:1},
+  {t:"Lo que haríamos distinto", s:"04:35", e:"05:20", d:"45 s", m:"Reflexión honesta", sel:1},
+  {t:"El error que nos costó tres meses", s:"05:44", e:"06:31", d:"47 s", m:"Confesión con tensión", sel:1},
+  {t:"Cómo validamos sin plata", s:"06:55", e:"07:40", d:"45 s", m:"Consejo accionable", sel:0},
+  {t:"El día que casi cerramos", s:"08:02", e:"08:50", d:"48 s", m:"Momento de alta carga", sel:0},
+  {t:"Nuestro proceso de contratación", s:"09:15", e:"10:02", d:"47 s", m:"Detalle operativo", sel:0},
+  {t:"La charla con el primer inversor", s:"10:25", e:"11:12", d:"47 s", m:"Historia con tensión", sel:0},
+  {t:"La métrica que miramos todos los días", s:"11:38", e:"12:25", d:"47 s", m:"Dato concreto y útil", sel:0},
+  {t:"Qué hacemos con los clientes que se van", s:"12:50", e:"13:36", d:"46 s", m:"Tema de retención", sel:0},
+  {t:"El rol del diseño en un equipo chico", s:"13:58", e:"14:44", d:"46 s", m:"Punto de vista de producto", sel:0},
+  {t:"Consejos para arrancar sin red", s:"15:10", e:"15:55", d:"45 s", m:"Cierre accionable", sel:0},
+  {t:"Cómo elegimos las herramientas", s:"16:20", e:"17:05", d:"45 s", m:"Decisión práctica", sel:0},
+  {t:"El peor consejo que recibimos", s:"17:30", e:"18:15", d:"45 s", m:"Contraste con humor", sel:0},
+  {t:"La rutina de un día normal", s:"18:40", e:"19:26", d:"46 s", m:"Escena cotidiana", sel:0},
+  {t:"Qué nos falta todavía", s:"19:50", e:"20:36", d:"46 s", m:"Mirada a futuro", sel:0},
+  {t:"Mensaje para quien recién empieza", s:"21:02", e:"21:48", d:"46 s", m:"Cierre emotivo", sel:0},
+  {t:"Dónde nos pueden encontrar", s:"22:15", e:"23:00", d:"45 s", m:"Llamado a la acción", sel:0}
+];
+
+function rowHTML(c, i){
+  return '<div class="row'+(c.sel?' is-sel':'')+'" data-od-id="candidate-row-'+(i+1)+'">'+
+    '<label class="check"><input type="checkbox"'+(c.sel?' checked':'')+' aria-label="'+c.t+'"><span class="box">'+
+    '<svg viewBox="0 0 12 12" aria-hidden="true"><path d="M2.5 6.4 5 8.7 9.5 3.4" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>'+
+    '</span></label>'+
+    '<span class="c-title">'+c.t+'</span>'+
+    '<span class="c-range">'+c.s+' – '+c.e+'</span>'+
+    '<span class="c-dur">'+c.d+'</span>'+
+    '<span class="c-reason">'+c.m+'</span>'+
+  '</div>';
+}
+
+document.querySelectorAll('.artboard').forEach(function(board){
+  var list = board.querySelector('[data-role="list"]');
+  CANDIDATES.forEach(function(c, i){ list.insertAdjacentHTML('beforeend', rowHTML(c, i)); });
+
+  var countEl = board.querySelector('[data-role="count"]');
+  var cta = board.querySelector('[data-role="cta"]');
+  var toggleAll = board.querySelector('[data-role="toggle-all"]');
+
+  function refresh(){
+    var rows = list.querySelectorAll('.row');
+    var n = 0;
+    rows.forEach(function(r){
+      var input = r.querySelector('input');
+      r.classList.toggle('is-sel', input.checked);
+      if(input.checked) n++;
+    });
+    countEl.textContent = n;
+    cta.textContent = n ? ('Generar '+n+' clip'+(n===1?'':'s')) : 'Generar clips';
+    cta.disabled = n === 0;
+    var all = n === CANDIDATES.length;
+    toggleAll.textContent = all ? 'Deseleccionar todos' : 'Seleccionar todos';
+  }
+
+  list.addEventListener('change', function(ev){
+    if(ev.target.matches('input[type=checkbox]')) refresh();
+  });
+
+  toggleAll.addEventListener('click', function(){
+    var all = CANDIDATES.length === list.querySelectorAll('.row input:checked').length;
+    list.querySelectorAll('.row input').forEach(function(i){ i.checked = !all; });
+    refresh();
+  });
+
+  refresh();
+});
+</script>
+</body>
+</html>

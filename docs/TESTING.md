@@ -110,8 +110,9 @@ distinción importa: un rojo por "falta una herramienta" entrena a la gente a
 ignorar el rojo. Emiten `SKIP: ...` por stderr.
 
 Lo mismo con libass: un ffmpeg sin `ass` saltea los tests que queman
-subtítulos. En macOS el `ffmpeg` de Homebrew **no trae libass**; usá
-`ffmpeg-full` y apuntá la variable:
+subtítulos. En macOS el `ffmpeg` estándar de Homebrew **no trae libass**;
+`ffmpeg::resolve` busca primero `ffmpeg-full` (`/opt/homebrew/opt/ffmpeg-full/bin`
+y `/usr/local/opt/ffmpeg-full/bin`), o podés apuntar la variable manualmente:
 
 ```bash
 FREEREELS_FFMPEG="$(brew --prefix ffmpeg-full)/bin/ffmpeg" cargo test

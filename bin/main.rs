@@ -1,269 +1,1913 @@
-//! FreeReels — UI iced.
+//! FreeReels — UI iced (Ruta A «Calma tonal», Apple HIG dark-first).
 //!
 //! El binario es deliberadamente delgado: **toda la lógica de estado vive en
-//! `freereels::app`** y acá solo se conecta con iced (tasks y widgets).
-//! Así las transiciones se pueden testear sin abrir una ventana.
+//! `freereels::app`** y acá solo se conecta con iced (tasks, tema y vistas).
 
-use freereels::app::{self, Message, Screen, State};
+mod icons;
+mod theme;
+
+use freereels::app::{self, FfmpegState, Message, Screen, State, Step};
+use freereels::pipeline::Progress;
+use freereels::render;
+use iced::alignment::{Horizontal, Vertical};
+use iced::widget::text::Wrapping;
 use iced::widget::{
-    Column, button, checkbox, column, container, progress_bar, row, scrollable, text, text_input,
+    Column, Row, button, column, container, mouse_area, pin, progress_bar, row, scrollable, space,
+    stack, text, text_input,
 };
-use iced::{Element, Theme};
+use iced::{Color, Element, Length, Subscription};
 
 fn main() -> iced::Result {
     iced::application(app::boot, app::update, view)
         .title("FreeReels")
+        .font(theme::INTER_BYTES)
+        .font(theme::JETBRAINS_MONO_BYTES)
+        .default_font(theme::FONT_SANS)
         // Función libre, no closure: con un `|_|` el compilador no puede
-        // generalizar el lifetime de `&State` y falla con "not general enough".
-        .theme(theme)
-        .window_size((780.0, 760.0))
+        // generalizar el lifetime de `&State`.
+        .theme(theme::app_theme)
+        .subscription(subscription)
+        .window_size((1280.0, 860.0))
         .centered()
         .run()
 }
 
-fn theme(_state: &State) -> Theme {
-    Theme::TokyoNight
+fn subscription(state: &State) -> Subscription<Message> {
+    if state.is_animating() {
+        iced::window::frames().map(Message::AnimationTick)
+    } else {
+        Subscription::none()
+    }
 }
 
 fn view(state: &State) -> Element<'_, Message> {
-    let mut content = column![
-        text("FreeReels").size(30),
-        text("Convertí videos largos en clips verticales 9:16").size(13),
-        container(config_section(state)).padding(12),
-        container(source_section(state)).padding(12),
+    let active = state.active_step();
+    let main_pane = match active {
+        Step::Video => video_view(state),
+        Step::Candidates => candidates_view(state),
+        Step::Render => render_view(state),
+        Step::Clips => clips_view(state),
+    };
+
+    let shell = column![
+        toolbar(state, active),
+        hline(),
+        row![
+            sidebar(state, active),
+            container(main_pane)
+                .width(Length::Fill)
+                .height(Length::Fill),
+        ]
+        .width(Length::Fill)
+        .height(Length::Fill),
     ]
-    .spacing(14)
-    .padding(20);
+    .width(Length::Fill)
+    .height(Length::Fill);
 
-    if !state.candidates.is_empty() {
-        content = content.push(container(candidates_section(state)).padding(12));
+    let base: Element<'_, Message> = container(shell)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(theme::window_bg)
+        .into();
+
+    if state.show_settings_modal() {
+        stack![base, settings_modal(state)]
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
+    } else {
+        base
     }
-    content = content.push(container(clips_section(state)).padding(12));
-    content = content.push(text(state.readiness_line()).size(13));
-    content = content.push(text(&state.status).size(13));
-
-    scrollable(content).into()
 }
 
-/// Key + ffmpeg + cuenta de ChatGPT. Mientras algo falle, esta sección es la
-/// única con acciones habilitadas.
-fn config_section(state: &State) -> Column<'_, Message> {
-    let key_status = if state.has_assemblyai_key {
-        "✅ Key de AssemblyAI guardada en el keychain"
+// ---------------------------------------------------------------------------
+// Chrome compartido: toolbar superior + sidebar de 5 pasos
+// ---------------------------------------------------------------------------
+
+fn toolbar(state: &State, active: Step) -> Element<'_, Message> {
+    let mut bar = row![
+        text("FreeReels")
+            .size(13)
+            .font(theme::FONT_SANS_SEMIBOLD)
+            .color(theme::FG),
+        text("/").size(13).color(theme::MUTED),
+        text(active.label())
+            .size(13)
+            .font(theme::FONT_SANS_MEDIUM)
+            .color(theme::FG),
+        space::horizontal(),
+    ]
+    .spacing(10)
+    .align_y(Vertical::Center);
+
+    if matches!(active, Step::Candidates) || (active == Step::Video && state.source.is_some()) {
+        bar = bar.push(selector_chip(state));
+    }
+
+    if let Some(status_badge) = toolbar_status(state, active) {
+        bar = bar.push(status_badge);
+    }
+
+    bar = bar.push(settings_icon_button(state));
+
+    container(bar)
+        .width(Length::Fill)
+        .height(46)
+        .padding([0, 16])
+        .align_y(Vertical::Center)
+        .into()
+}
+
+fn settings_icon_button(state: &State) -> Element<'_, Message> {
+    let icon_color =
+        if !state.setup_complete() && matches!(state.ffmpeg, FfmpegState::Broken { .. }) {
+            theme::DANGER
+        } else if state.show_settings_modal() {
+            theme::FG
+        } else {
+            theme::FG_2
+        };
+    let msg = if state.show_settings_modal() && state.setup_complete() {
+        Message::CloseSettings
     } else {
-        "⚠️ Falta la key de AssemblyAI"
+        Message::OpenSettings
     };
+    button(
+        container(icons::settings(16.0, icon_color))
+            .center_x(Length::Fill)
+            .center_y(Length::Fill),
+    )
+    .on_press(msg)
+    .width(30)
+    .height(30)
+    .padding(0)
+    .style(theme::icon_btn)
+    .into()
+}
 
-    let ffmpeg_status = match &state.ffmpeg {
-        app::FfmpegState::Ready { path } => format!("✅ ffmpeg: {path}"),
-        app::FfmpegState::Checking => "⏳ Verificando ffmpeg…".to_string(),
-        app::FfmpegState::Broken { message } => format!("❌ {message}"),
-        app::FfmpegState::Unknown => "⏳ ffmpeg sin verificar".to_string(),
-    };
+fn selector_chip(state: &State) -> Element<'_, Message> {
+    let content = row![
+        text(format!("Selector · {}", state.selector_label()))
+            .size(12)
+            .color(theme::FG_2),
+        icons::chevron_down(11.0, theme::MUTED),
+    ]
+    .spacing(7)
+    .align_y(Vertical::Center);
 
-    let mut section = column![text("Configuración").size(18), text(key_status).size(12)].spacing(6);
+    button(content)
+        .on_press(Message::ToggleSelector)
+        .padding([5, 10])
+        .style(theme::chip_btn)
+        .into()
+}
 
-    if !state.has_assemblyai_key {
-        section = section.push(
-            row![
-                text_input("API key de AssemblyAI", &state.key_input)
-                    .on_input(Message::KeyChanged)
-                    .on_submit(Message::SaveKey)
-                    .secure(true),
-                button("Guardar").on_press(Message::SaveKey).padding(8),
-            ]
-            .spacing(8),
+fn toolbar_status(state: &State, active: Step) -> Option<Element<'_, Message>> {
+    if state.screen == Screen::Analyzing {
+        return Some(status_spinner("Analizando…"));
+    }
+    if state.screen == Screen::FindingCandidates {
+        let label = match state.progress {
+            Some(Progress::Selecting) => "Seleccionando…",
+            _ => "Transcribiendo…",
+        };
+        return Some(status_spinner(label));
+    }
+    if state.screen == Screen::Working {
+        return Some(status_pill(theme::SUCCESS, "ffmpeg listo"));
+    }
+    if active == Step::Render && matches!(state.ffmpeg, FfmpegState::Ready { .. }) {
+        return Some(status_pill(theme::SUCCESS, "ffmpeg listo"));
+    }
+    if state.setup_complete() {
+        return Some(status_pill(theme::SUCCESS, "Listo"));
+    }
+    None
+}
+
+fn status_pill(dot_color: Color, label: &str) -> Element<'_, Message> {
+    row![
+        status_dot(dot_color),
+        text(label).size(12).color(theme::FG_2),
+    ]
+    .spacing(6)
+    .align_y(Vertical::Center)
+    .into()
+}
+
+fn status_spinner(label: &str) -> Element<'_, Message> {
+    row![
+        icons::loader(13.0, theme::ACCENT),
+        text(label).size(12).color(theme::FG_2),
+    ]
+    .spacing(6)
+    .align_y(Vertical::Center)
+    .into()
+}
+
+fn sidebar(state: &State, active: Step) -> Element<'_, Message> {
+    let mut items = Column::new().spacing(2).push(
+        container(
+            text("FLUJO")
+                .size(11)
+                .font(theme::FONT_SANS_SEMIBOLD)
+                .color(theme::MUTED_2),
+        )
+        .padding([0, 9])
+        .height(24),
+    );
+
+    let file_sub = state.source_file_name();
+
+    for step in Step::ALL {
+        let is_active = step == active;
+        let is_done = state.step_done(step);
+        let is_enabled = state.step_enabled(step);
+
+        let num = text(format!("{}", step.number()))
+            .size(11)
+            .font(theme::FONT_MONO)
+            .color(if is_active {
+                theme::ACCENT
+            } else {
+                theme::MUTED_2
+            });
+
+        let title_col: Element<'_, Message> = if step == Step::Video {
+            if let Some(name) = file_sub.clone() {
+                column![
+                    text(step.label())
+                        .size(13)
+                        .font(if is_active {
+                            theme::FONT_SANS_MEDIUM
+                        } else {
+                            theme::FONT_SANS
+                        })
+                        .color(if is_active {
+                            theme::FG
+                        } else if is_enabled {
+                            theme::FG_2
+                        } else {
+                            theme::MUTED_2
+                        }),
+                    text(name)
+                        .size(11)
+                        .color(theme::MUTED_2)
+                        .wrapping(Wrapping::None),
+                ]
+                .spacing(1)
+                .width(Length::Fill)
+                .clip(true)
+                .into()
+            } else {
+                step_title(step.label(), is_active, is_enabled)
+            }
+        } else {
+            step_title(step.label(), is_active, is_enabled)
+        };
+
+        let mut step_row = row![num, title_col]
+            .spacing(9)
+            .align_y(Vertical::Center)
+            .width(Length::Fill);
+
+        if is_done {
+            step_row = step_row.push(icons::check(12.0, theme::SUCCESS));
+        } else if step == Step::Candidates && !state.candidates.is_empty() {
+            step_row = step_row.push(count_badge(state.candidates.len()));
+        } else if step == Step::Clips && !state.clips.is_empty() {
+            step_row = step_row.push(count_badge(state.clips.len()));
+        }
+
+        items = items.push(
+            button(step_row)
+                .on_press_maybe(is_enabled.then_some(Message::Navigate(step)))
+                .width(Length::Fill)
+                .padding([7, 9])
+                .style(theme::step_btn(is_active)),
         );
     }
 
-    section = section.push(text(ffmpeg_status).size(12));
-    section = section.push(chatgpt_row(state));
-    section
+    items = items.push(space::vertical());
+
+    let gear_color = if state.show_settings_modal() {
+        theme::ACCENT
+    } else {
+        theme::MUTED
+    };
+    let settings_row = row![
+        icons::settings(14.0, gear_color),
+        step_title("Configuración", state.show_settings_modal(), true),
+    ]
+    .spacing(9)
+    .align_y(Vertical::Center)
+    .width(Length::Fill);
+
+    items = items.push(
+        button(settings_row)
+            .on_press(Message::OpenSettings)
+            .width(Length::Fill)
+            .padding([7, 9])
+            .style(theme::step_btn(state.show_settings_modal())),
+    );
+
+    container(items)
+        .width(216)
+        .height(Length::Fill)
+        .padding([14, 10])
+        .style(theme::sidebar_bg)
+        .into()
 }
 
-/// Conexión opcional con la suscripción de ChatGPT.
-fn chatgpt_row(state: &State) -> Element<'_, Message> {
+fn step_title(label: &'static str, is_active: bool, is_enabled: bool) -> Element<'static, Message> {
+    text(label)
+        .size(13)
+        .font(if is_active {
+            theme::FONT_SANS_MEDIUM
+        } else {
+            theme::FONT_SANS
+        })
+        .color(if is_active {
+            theme::FG
+        } else if is_enabled {
+            theme::FG_2
+        } else {
+            theme::MUTED_2
+        })
+        .width(Length::Fill)
+        .into()
+}
+
+fn count_badge(count: usize) -> Element<'static, Message> {
+    container(
+        text(format!("{count}"))
+            .size(11)
+            .font(theme::FONT_MONO)
+            .color(theme::FG_2),
+    )
+    .padding([2, 6])
+    .style(theme::step_badge)
+    .into()
+}
+
+// ---------------------------------------------------------------------------
+// Configuración · Modal (Pop-up)
+// ---------------------------------------------------------------------------
+
+fn settings_modal(state: &State) -> Element<'_, Message> {
+    let can_close = state.setup_complete();
+
+    let mut header_row = row![
+        column![
+            text("Configuración")
+                .size(18)
+                .font(theme::FONT_SANS_SEMIBOLD)
+                .color(theme::FG),
+            text("Prepará FreeReels para tus clips. Todo queda guardado en tu equipo.")
+                .size(13)
+                .color(theme::MUTED),
+        ]
+        .spacing(3)
+        .width(Length::Fill),
+    ]
+    .spacing(12)
+    .align_y(Vertical::Top);
+
+    if can_close {
+        header_row = header_row.push(
+            button(
+                container(icons::x_close(15.0, theme::FG_2))
+                    .center_x(Length::Fill)
+                    .center_y(Length::Fill),
+            )
+            .on_press(Message::CloseSettings)
+            .width(28)
+            .height(28)
+            .padding(0)
+            .style(theme::icon_btn),
+        );
+    }
+
+    let head = container(header_row).padding([18, 22]);
+
+    let body_items = column![
+        setup_assemblyai_item(state),
+        hline(),
+        setup_ffmpeg_item(state),
+        hline(),
+        setup_chatgpt_item(state),
+    ];
+
+    let body = container(body_items).width(Length::Fill).padding([4, 22]);
+
+    let foot_hint = if !state.has_assemblyai_key {
+        "Falta la clave de AssemblyAI para poder transcribir."
+    } else if matches!(state.ffmpeg, FfmpegState::Checking | FfmpegState::Unknown) {
+        "Esperando a que termine la verificación."
+    } else if matches!(state.ffmpeg, FfmpegState::Broken { .. }) {
+        "Arreglá ffmpeg para poder renderizar."
+    } else {
+        "Todo listo para trabajar."
+    };
+
+    let cta_label = if state.source.is_some() {
+        "Listo"
+    } else {
+        "Continuar"
+    };
+    let cta = primary_button(cta_label, can_close.then_some(Message::CloseSettings));
+
+    let foot = container(
+        row![
+            text(foot_hint).size(12).color(theme::MUTED),
+            space::horizontal(),
+            cta,
+        ]
+        .spacing(12)
+        .align_y(Vertical::Center),
+    )
+    .width(Length::Fill)
+    .padding([12, 22]);
+
+    let dialog = mouse_area(
+        container(column![head, hline(), body, hline(), foot])
+            .max_width(580)
+            .style(theme::modal_sheet),
+    );
+
+    let backdrop = container(dialog)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .padding(24)
+        .center_x(Length::Fill)
+        .center_y(Length::Fill)
+        .style(theme::modal_backdrop);
+
+    if can_close {
+        mouse_area(backdrop).on_press(Message::CloseSettings).into()
+    } else {
+        backdrop.into()
+    }
+}
+
+fn setup_assemblyai_item(state: &State) -> Element<'_, Message> {
+    let show_editor = !state.has_assemblyai_key || state.editing_key;
+    let icon_color = if state.key_error.is_some() {
+        theme::DANGER
+    } else if state.has_assemblyai_key && !state.editing_key {
+        theme::SUCCESS
+    } else {
+        theme::FG_2
+    };
+
+    let ico = setup_icon(icons::clock(18.0, icon_color));
+
+    if !show_editor {
+        return container(
+            row![
+                ico,
+                column![
+                    text("AssemblyAI")
+                        .size(14)
+                        .font(theme::FONT_SANS_SEMIBOLD)
+                        .color(theme::FG),
+                    text("Clave guardada en tu equipo.")
+                        .size(13)
+                        .color(theme::MUTED),
+                    row![
+                        status_dot(theme::SUCCESS),
+                        text("Guardada").size(13).color(theme::SUCCESS),
+                    ]
+                    .spacing(7)
+                    .align_y(Vertical::Center),
+                ]
+                .spacing(4)
+                .width(Length::Fill),
+                ghost_button("Editar", Some(Message::StartEditKey)),
+            ]
+            .spacing(14)
+            .align_y(Vertical::Center),
+        )
+        .padding([16, 0])
+        .into();
+    }
+
+    let has_err = state.key_error.is_some();
+    let mut actions = row![
+        text_input("Pegá tu clave acá", &state.key_input)
+            .on_input(Message::KeyChanged)
+            .on_submit(Message::SaveKey)
+            .secure(true)
+            .size(14)
+            .padding([7, 10])
+            .width(Length::Fill)
+            .style(theme::text_field(has_err)),
+        secondary_button("Guardar", Some(Message::SaveKey)),
+    ]
+    .spacing(8)
+    .align_y(Vertical::Center);
+
+    if state.has_assemblyai_key {
+        actions = actions.push(ghost_button("Cancelar", Some(Message::CancelEditKey)));
+    }
+
+    let mut body = column![
+        text("AssemblyAI")
+            .size(14)
+            .font(theme::FONT_SANS_SEMIBOLD)
+            .color(theme::FG),
+        text("Necesitás una clave para transcribir. Creala gratis en assemblyai.com.")
+            .size(13)
+            .color(theme::MUTED),
+        container(actions).padding([6, 0]),
+    ]
+    .spacing(3)
+    .width(Length::Fill);
+
+    if let Some(err) = &state.key_error {
+        body = body.push(
+            text(format!("No se pudo guardar la clave: {err}"))
+                .size(12)
+                .color(theme::DANGER),
+        );
+    }
+
+    container(row![ico, body].spacing(14).align_y(Vertical::Top))
+        .padding([16, 0])
+        .into()
+}
+
+fn setup_ffmpeg_item(state: &State) -> Element<'_, Message> {
+    let (ico, status_block): (Element<'_, Message>, Element<'_, Message>) = match &state.ffmpeg {
+        FfmpegState::Ready { path } => (
+            setup_icon(icons::check(18.0, theme::SUCCESS)),
+            row![
+                status_dot(theme::SUCCESS),
+                text("ffmpeg listo").size(13).color(theme::SUCCESS),
+                text(path)
+                    .size(12)
+                    .font(theme::FONT_MONO)
+                    .color(theme::MUTED)
+                    .wrapping(Wrapping::None),
+            ]
+            .spacing(7)
+            .align_y(Vertical::Center)
+            .into(),
+        ),
+        FfmpegState::Checking | FfmpegState::Unknown => (
+            setup_icon(icons::loader(16.0, theme::ACCENT)),
+            row![
+                icons::loader(13.0, theme::ACCENT),
+                text("Verificando ffmpeg…").size(13).color(theme::FG_2),
+            ]
+            .spacing(7)
+            .align_y(Vertical::Center)
+            .into(),
+        ),
+        FfmpegState::Broken { message } => {
+            let banner = error_banner(
+                message,
+                "Sin libass y libx264 no se pueden quemar los subtítulos ni codificar los clips. Instalá una build completa de ffmpeg y volvé a verificar.",
+                Some(secondary_button(
+                    "Verificar de nuevo",
+                    Some(Message::RefreshKey),
+                )),
+            );
+            (
+                setup_icon(icons::alert_triangle(18.0, theme::DANGER)),
+                column![
+                    row![
+                        status_dot(theme::DANGER),
+                        text("ffmpeg roto").size(13).color(theme::DANGER),
+                    ]
+                    .spacing(7)
+                    .align_y(Vertical::Center),
+                    banner,
+                ]
+                .spacing(10)
+                .into(),
+            )
+        }
+    };
+
+    container(
+        row![
+            ico,
+            column![
+                text("ffmpeg")
+                    .size(14)
+                    .font(theme::FONT_SANS_SEMIBOLD)
+                    .color(theme::FG),
+                text("Necesario para recortar y renderizar los clips.")
+                    .size(13)
+                    .color(theme::MUTED),
+                status_block,
+            ]
+            .spacing(4)
+            .width(Length::Fill),
+        ]
+        .spacing(14)
+        .align_y(Vertical::Top),
+    )
+    .padding([16, 0])
+    .into()
+}
+
+fn setup_chatgpt_item(state: &State) -> Element<'_, Message> {
+    let icon_color = if state.chatgpt.is_some() {
+        theme::SUCCESS
+    } else {
+        theme::FG_2
+    };
+    let ico = setup_icon(icons::app_window(18.0, icon_color));
+
+    let title_row = row![
+        text("ChatGPT")
+            .size(14)
+            .font(theme::FONT_SANS_SEMIBOLD)
+            .color(theme::FG),
+        container(text("Opcional").size(12).color(theme::FG_2))
+            .padding([2, 8])
+            .style(theme::idle_badge),
+    ]
+    .spacing(8)
+    .align_y(Vertical::Center);
+
     if state.signing_in {
-        return text("⏳ Esperando la autorización en el navegador…")
-            .size(12)
+        return container(
+            row![
+                ico,
+                column![
+                    title_row,
+                    row![
+                        icons::loader(13.0, theme::ACCENT),
+                        text("Conectando en el navegador…")
+                            .size(13)
+                            .color(theme::FG_2),
+                    ]
+                    .spacing(7)
+                    .align_y(Vertical::Center),
+                ]
+                .spacing(6)
+                .width(Length::Fill),
+            ]
+            .spacing(14)
+            .align_y(Vertical::Top),
+        )
+        .padding([16, 0])
+        .into();
+    }
+
+    if let Some(account) = &state.chatgpt {
+        return container(
+            row![
+                ico,
+                column![
+                    title_row,
+                    row![
+                        status_dot(theme::SUCCESS),
+                        text(format!("Conectado · {}", account.label))
+                            .size(13)
+                            .color(theme::SUCCESS),
+                    ]
+                    .spacing(7)
+                    .align_y(Vertical::Center),
+                    container(animated_switch(
+                        state.use_chatgpt,
+                        state.use_chatgpt_progress,
+                        "Usar ChatGPT para proponer los candidatos",
+                        Message::ToggleUseChatGpt,
+                    ))
+                    .padding([4, 0]),
+                ]
+                .spacing(5)
+                .width(Length::Fill),
+                ghost_button("Desconectar", Some(Message::DisconnectChatGpt)),
+            ]
+            .spacing(14)
+            .align_y(Vertical::Top),
+        )
+        .padding([16, 0])
+        .into();
+    }
+
+    container(
+        row![
+            ico,
+            column![
+                title_row,
+                text("Mejora la selección de candidatos con tu suscripción.")
+                    .size(13)
+                    .color(theme::MUTED),
+                container(secondary_button("Conectar", Some(Message::SignInChatGpt)))
+                    .padding([6, 0]),
+            ]
+            .spacing(4)
+            .width(Length::Fill),
+        ]
+        .spacing(14)
+        .align_y(Vertical::Top),
+    )
+    .padding([16, 0])
+    .into()
+}
+
+// ---------------------------------------------------------------------------
+// 02 · Video (Fuente)
+// ---------------------------------------------------------------------------
+
+fn video_view(state: &State) -> Element<'_, Message> {
+    if let Some(err) = &state.source_error {
+        let head = content_header("Video", "Revisá el archivo antes de transcribir.", None);
+        let banner = error_banner(
+            "No se pudo leer el video",
+            err,
+            Some(secondary_button(
+                "Elegir otro video",
+                Some(Message::PickSource),
+            )),
+        );
+        let body = container(column![banner].max_width(640))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .padding([6, 24]);
+        let foot = content_footer_hint(
+            "El video no se pudo analizar.",
+            primary_button_lg("Analizar", None),
+        );
+        return column![head, body, foot]
+            .width(Length::Fill)
+            .height(Length::Fill)
             .into();
     }
 
-    let mut content = Column::new().spacing(6);
-
-    match &state.chatgpt {
-        Some(account) => {
-            content = content.push(
+    if state.screen == Screen::Analyzing {
+        let head = content_header("Video", "Leyendo el archivo…", None);
+        let name = state
+            .source_file_name()
+            .unwrap_or_else(|| state.source_input.clone());
+        let cards = column![
+            file_card(&name, &state.source_input, None),
+            container(
                 row![
-                    text(format!("✅ ChatGPT: {}", account.label)).size(12),
-                    button("Reconectar")
-                        .on_press(Message::SignInChatGpt)
-                        .padding(6),
+                    icons::loader(16.0, theme::ACCENT),
+                    column![
+                        text("Analizando video…")
+                            .size(13)
+                            .font(theme::FONT_SANS_MEDIUM)
+                            .color(theme::FG),
+                        text("Duración, resolución, audio y resumen del recorte")
+                            .size(12)
+                            .color(theme::MUTED),
+                    ]
+                    .spacing(2)
+                    .width(Length::Fill),
+                    progress_bar(0.0..=1.0, 0.55)
+                        .length(180)
+                        .girth(6)
+                        .style(theme::progress_style),
                 ]
-                .spacing(8),
-            );
-            content = content.push(
-                checkbox(state.use_chatgpt)
-                    .label("Usar ChatGPT para elegir los candidatos")
-                    .on_toggle(Message::ToggleUseChatGpt)
-                    .size(16)
-                    .text_size(12),
-            );
-        }
-        None => {
-            content = content.push(
+                .spacing(14)
+                .align_y(Vertical::Center),
+            )
+            .padding([16, 18])
+            .style(theme::card),
+        ]
+        .spacing(12)
+        .max_width(640);
+
+        let body = container(cards)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .padding([6, 24]);
+        let foot = content_footer_hint(
+            "Esto tarda unos segundos.",
+            primary_button_lg("Analizar", None),
+        );
+        return column![head, body, foot]
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into();
+    }
+
+    if let Some(info) = &state.source {
+        let head = content_header("Video", "Revisá el archivo antes de transcribir.", None);
+        let name = state
+            .source_file_name()
+            .unwrap_or_else(|| info.path.display().to_string());
+        let meta = format!(
+            "{} · {}×{}",
+            format_duration(info.duration_secs),
+            info.width,
+            info.height
+        );
+
+        let crop_card = container(
+            column![
+                text("Resumen del recorte").size(12).color(theme::MUTED),
                 row![
-                    text("Selección automática (sin LLM)").size(12),
-                    button("Conectar con ChatGPT")
-                        .on_press(Message::SignInChatGpt)
-                        .padding(6),
+                    text(format!("{}×{}", info.width, info.height))
+                        .size(14)
+                        .font(theme::FONT_MONO)
+                        .color(theme::FG_2),
+                    icons::arrow_right(14.0, theme::MUTED),
+                    text(format!("recorte {}×{}", info.crop.w, info.crop.h))
+                        .size(14)
+                        .font(theme::FONT_MONO)
+                        .color(theme::FG_2),
+                    icons::arrow_right(14.0, theme::MUTED),
+                    text(format!("salida {}×{}", render::OUT_W, render::OUT_H))
+                        .size(14)
+                        .font(theme::FONT_MONO_MEDIUM)
+                        .color(theme::FG),
                 ]
-                .spacing(8),
-            );
-        }
-    }
-    content.into()
-}
+                .spacing(10)
+                .align_y(Vertical::Center),
+                text("El recorte se centra en el cuadro vertical 9:16. En el MVP es siempre centrado.")
+                    .size(13)
+                    .color(theme::MUTED),
+            ]
+            .spacing(6),
+        )
+        .width(Length::Fill)
+        .padding([16, 18])
+        .style(theme::card);
 
-/// Elegir video + analizarlo + buscar candidatos.
-fn source_section(state: &State) -> Column<'_, Message> {
-    let mut section = column![text("Video").size(18)].spacing(6);
-
-    let busy = matches!(
-        state.screen,
-        Screen::Analyzing | Screen::FindingCandidates | Screen::Working
-    );
-
-    section = section.push(
-        row![
-            text_input("Ruta del video (mp4, mov, mkv…)", &state.source_input)
-                .on_input(Message::SourceChanged)
-                .on_submit(Message::Analyze),
-            button("Elegir…")
-                .on_press_maybe((!busy).then_some(Message::PickSource))
-                .padding(8),
-            button("Analizar")
-                .on_press_maybe((!busy).then_some(Message::Analyze))
-                .padding(8),
+        let cards = column![
+            file_card(&name, &meta, Some(&info.path.display().to_string())),
+            crop_card,
         ]
-        .spacing(8),
-    );
+        .spacing(12)
+        .max_width(640);
 
-    if let Some(source) = &state.source {
-        section = section.push(text(source.crop_summary()).size(12));
-        section = section.push(text(format!("Duración: {:.1} s", source.duration_secs)).size(12));
-    }
+        let scroll = scrollable(container(cards).width(Length::Fill).padding([6, 24]))
+            .height(Length::Fill)
+            .style(theme::scroll_style);
 
-    if matches!(state.screen, Screen::FindingCandidates | Screen::Working) {
-        section =
-            section.push(progress_bar(0.0..=1.0, app::progress_fraction(state.progress)).girth(10));
-    }
-
-    section = section.push(
-        row![
-            button("Buscar candidatos")
-                .on_press_maybe(
-                    state
-                        .can_find_candidates()
-                        .then_some(Message::FindCandidates)
-                )
-                .padding(10),
-            button("Limpiar").on_press(Message::Reset).padding(10),
-        ]
-        .spacing(8),
-    );
-    section
-}
-
-/// Lista de candidatos con checkboxes. El usuario decide qué se renderiza.
-fn candidates_section(state: &State) -> Column<'_, Message> {
-    let mut section = column![
-        text(format!(
-            "Candidatos ({}/{})",
-            state.selected_count(),
-            state.candidates.len()
-        ))
-        .size(18)
-    ]
-    .spacing(6);
-
-    section = section.push(text("Destildá los que no quieras generar.").size(12));
-
-    let mut list = Column::new().spacing(4);
-    for (index, candidate) in state.candidates.iter().enumerate() {
-        let label = format!(
-            "{} — {}–{} ({:.0} s)",
-            candidate.segment.title,
-            timestamp(candidate.segment.start_ms),
-            timestamp(candidate.segment.end_ms),
-            (candidate
-                .segment
-                .end_ms
-                .saturating_sub(candidate.segment.start_ms)) as f64
-                / 1000.0,
+        let foot = content_footer_split(
+            ghost_button(
+                "Cambiar video",
+                (!state.is_busy()).then_some(Message::PickSource),
+            ),
+            primary_button_lg(
+                "Buscar candidatos",
+                state
+                    .can_find_candidates()
+                    .then_some(Message::FindCandidates),
+            ),
         );
-        list = list.push(
-            checkbox(candidate.selected)
-                .label(label)
-                .on_toggle(move |_| Message::ToggleCandidate(index))
-                .size(16)
-                .text_size(12),
-        );
+        return column![head, scroll, foot]
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into();
     }
-    section = section.push(list);
 
-    section = section.push(
-        row![
-            button("Todos")
-                .on_press(Message::SelectAllCandidates)
-                .padding(6),
-            button("Ninguno")
-                .on_press(Message::SelectNoneCandidates)
-                .padding(6),
-            button(text(format!("Generar {} clip(s)", state.selected_count())))
-                .on_press_maybe(state.can_generate().then_some(Message::Generate))
-                .padding(10),
-        ]
-        .spacing(8),
-    );
-    section
-}
+    if !state.source_input.trim().is_empty() {
+        let head = content_header(
+            "Video",
+            "Analizá el archivo elegido para verificar duración, resolución y recorte.",
+            None,
+        );
+        let name = state
+            .source_file_name()
+            .unwrap_or_else(|| state.source_input.clone());
+        let cards = column![file_card(
+            &name,
+            "Pendiente de análisis",
+            Some(&state.source_input)
+        )]
+        .spacing(12)
+        .max_width(640);
+        let body = container(cards)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .padding([6, 24]);
+        let foot = content_footer_split(
+            ghost_button("Cambiar video", Some(Message::PickSource)),
+            primary_button_lg(
+                "Analizar",
+                state.setup_complete().then_some(Message::Analyze),
+            ),
+        );
+        return column![head, body, foot]
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into();
+    }
 
-/// Resultado de la última corrida.
-fn clips_section(state: &State) -> Column<'_, Message> {
-    let mut section = column![text("Clips").size(18)].spacing(6);
-
-    if state.clips.is_empty() {
-        section = section.push(text("Todavía no hay clips generados.").size(12));
+    // Estado vacío: 02 · Fuente · sin archivo.
+    let cta_action = if state.setup_complete() {
+        Message::PickSource
     } else {
-        section = section.push(text(format!("{} clip(s) listos", state.clips.len())).size(12));
-        for clip in &state.clips {
-            section = section
-                .push(text(format!("• {} — {:.1} s", clip.title, clip.duration_secs)).size(12));
-            section = section.push(text(&clip.path).size(11));
-        }
-    }
+        Message::OpenSettings
+    };
+    let cta_label = if state.setup_complete() {
+        "Elegir un video"
+    } else {
+        "Completar configuración"
+    };
 
-    let mut actions = row![
-        button("Abrir carpeta de clips")
-            .on_press(Message::OpenClipsFolder)
-            .padding(8)
-    ]
-    .spacing(8);
-
-    if state.prepared.is_some() {
-        actions = actions.push(
-            button("Elegir otros clips")
-                .on_press(Message::BackToCandidates)
-                .padding(8),
-        );
-    }
-    section = section.push(actions);
-    section
+    empty_state(
+        icons::video(26.0, theme::MUTED),
+        "Elegí un video para empezar",
+        "Seleccioná un archivo local desde el explorador. Todo el procesamiento pasa en tu equipo, nada se sube a la nube.",
+        Some(primary_button_lg(cta_label, Some(cta_action))),
+    )
 }
 
-/// `mm:ss` para la lista de candidatos.
+fn file_card(name: &str, meta: &str, path: Option<&str>) -> Element<'static, Message> {
+    let mut col = column![
+        text("Archivo").size(12).color(theme::MUTED),
+        text(name.to_string())
+            .size(15)
+            .font(theme::FONT_SANS_MEDIUM)
+            .color(theme::FG),
+        text(meta.to_string()).size(13).color(theme::MUTED),
+    ]
+    .spacing(4);
+
+    if let Some(path_str) = path {
+        col = col.push(
+            text(path_str.to_string())
+                .size(11)
+                .font(theme::FONT_MONO)
+                .color(theme::MUTED_2)
+                .wrapping(Wrapping::None),
+        );
+    }
+
+    container(col)
+        .width(Length::Fill)
+        .padding([16, 18])
+        .style(theme::card)
+        .into()
+}
+
+// ---------------------------------------------------------------------------
+// 03 · Candidatos
+// ---------------------------------------------------------------------------
+
+fn candidates_view(state: &State) -> Element<'_, Message> {
+    if state.screen == Screen::FindingCandidates {
+        let head = content_header(
+            "Candidatos",
+            "Buscando los mejores momentos del video.",
+            None,
+        );
+        let stage_title = match state.progress {
+            Some(Progress::Selecting) => "Eligiendo los mejores momentos…",
+            _ => "Transcribiendo video…",
+        };
+        let loading = container(
+            column![
+                icons::loader(24.0, theme::ACCENT),
+                text(stage_title)
+                    .size(17)
+                    .font(theme::FONT_SANS_SEMIBOLD)
+                    .color(theme::FG),
+                container(
+                    text("Esto depende de la duración del video. La transcripción se hace una sola vez.")
+                        .size(13)
+                        .color(theme::MUTED)
+                        .align_x(Horizontal::Center),
+                )
+                .max_width(380),
+                container(
+                    progress_bar(0.0..=1.0, app::progress_fraction(state.progress))
+                        .length(320)
+                        .girth(6)
+                        .style(theme::progress_style),
+                )
+                .padding([8, 0]),
+            ]
+            .spacing(10)
+            .align_x(Horizontal::Center),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .center_x(Length::Fill)
+        .center_y(Length::Fill);
+
+        return column![head, loading]
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into();
+    }
+
+    if let Some(err) = &state.candidates_error {
+        let head = content_header(
+            "Candidatos",
+            "Buscando los mejores momentos del video.",
+            None,
+        );
+        let actions = row![
+            secondary_button(
+                "Reintentar",
+                state
+                    .can_find_candidates()
+                    .then_some(Message::FindCandidates),
+            ),
+            ghost_button("Cambiar selector", Some(Message::ToggleSelector)),
+        ]
+        .spacing(8);
+
+        let banner = error_banner(
+            "La transcripción o selección falló",
+            err,
+            Some(actions.into()),
+        );
+        let body = container(column![banner].max_width(760))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .padding([6, 24]);
+        let foot = content_footer_hint(
+            "No se pudieron generar candidatos.",
+            primary_button_lg("Generar clips", None),
+        );
+        return column![head, body, foot]
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into();
+    }
+
+    if state.candidates.is_empty() {
+        let head = content_header("Candidatos", "Elegí los clips que querés renderizar.", None);
+        let (title, sub, btn_label) = if state.prepared.is_some() {
+            (
+                "No encontramos candidatos",
+                "La transcripción terminó pero no devolvió segmentos válidos. Probá con otro video o cambiá el selector.",
+                "Cambiar video",
+            )
+        } else {
+            (
+                "Todavía no hay candidatos",
+                "Elegí y analizá un video primero para transcribirlo y proponer los momentos.",
+                "Ir a Video",
+            )
+        };
+        let empty = empty_state(
+            icons::video(26.0, theme::MUTED),
+            title,
+            sub,
+            Some(primary_button_lg(
+                btn_label,
+                Some(Message::Navigate(Step::Video)),
+            )),
+        );
+        let foot = content_footer_hint(
+            "Sin candidatos disponibles.",
+            primary_button_lg("Generar clips", None),
+        );
+        return column![head, empty, foot]
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into();
+    }
+
+    let total = state.candidates.len();
+    let selected = state.selected_count();
+    let all_selected = selected == total;
+    let toggle_label = if all_selected {
+        "Deseleccionar todos"
+    } else {
+        "Seleccionar todos"
+    };
+    let toggle_msg = if all_selected {
+        Message::SelectNoneCandidates
+    } else {
+        Message::SelectAllCandidates
+    };
+
+    let head = content_header(
+        "Candidatos",
+        "Elegí los clips que querés renderizar.",
+        Some(ghost_button(toggle_label, Some(toggle_msg))),
+    );
+
+    let col_header = container(
+        row![
+            space::Space::new().width(30),
+            text("TÍTULO")
+                .size(11)
+                .font(theme::FONT_SANS_SEMIBOLD)
+                .color(theme::MUTED_2)
+                .width(Length::FillPortion(10)),
+            text("RANGO")
+                .size(11)
+                .font(theme::FONT_SANS_SEMIBOLD)
+                .color(theme::MUTED_2)
+                .width(150),
+            text("DUR.")
+                .size(11)
+                .font(theme::FONT_SANS_SEMIBOLD)
+                .color(theme::MUTED_2)
+                .width(56),
+            text("MOTIVO")
+                .size(11)
+                .font(theme::FONT_SANS_SEMIBOLD)
+                .color(theme::MUTED_2)
+                .width(Length::FillPortion(13)),
+        ]
+        .align_y(Vertical::Center),
+    )
+    .padding([0, 22])
+    .height(24);
+
+    let mut rows = Column::new().spacing(2);
+    for (index, candidate) in state.candidates.iter().enumerate() {
+        rows = rows.push(candidate_row(index, candidate));
+    }
+
+    let list = scrollable(container(rows).width(Length::Fill).padding([0, 10]))
+        .height(Length::Fill)
+        .style(theme::scroll_style);
+
+    let count_label = row![
+        text(format!("{selected}"))
+            .size(13)
+            .font(theme::FONT_MONO_MEDIUM)
+            .color(theme::FG),
+        text(format!(" de {total} seleccionados"))
+            .size(13)
+            .color(theme::FG_2),
+    ]
+    .align_y(Vertical::Center);
+
+    let cta_text = if selected > 0 {
+        format!(
+            "Generar {selected} clip{}",
+            if selected == 1 { "" } else { "s" }
+        )
+    } else {
+        "Generar clips".to_string()
+    };
+
+    let foot = content_footer_split(
+        count_label.into(),
+        primary_button_lg_owned(cta_text, state.can_generate().then_some(Message::Generate)),
+    );
+
+    column![head, col_header, list, foot]
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
+}
+
+fn candidate_row(index: usize, candidate: &app::Candidate) -> Element<'_, Message> {
+    let is_sel = candidate.selected;
+    let dur_secs = candidate
+        .segment
+        .end_ms
+        .saturating_sub(candidate.segment.start_ms) as f64
+        / 1000.0;
+    let range = format!(
+        "{} – {}",
+        timestamp(candidate.segment.start_ms),
+        timestamp(candidate.segment.end_ms)
+    );
+
+    let check_box: Element<'_, Message> = if is_sel {
+        container(icons::check(11.0, theme::ACCENT_ON))
+            .width(18)
+            .height(18)
+            .center_x(18)
+            .center_y(18)
+            .style(theme::checkbox_indicator(true))
+            .into()
+    } else {
+        container(space::Space::new())
+            .width(18)
+            .height(18)
+            .style(theme::checkbox_indicator(false))
+            .into()
+    };
+
+    let content = row![
+        container(check_box).width(30).align_y(Vertical::Center),
+        container(
+            text(&candidate.segment.title)
+                .size(15)
+                .font(if is_sel {
+                    theme::FONT_SANS_MEDIUM
+                } else {
+                    theme::FONT_SANS
+                })
+                .color(if is_sel { theme::FG } else { theme::FG_2 })
+                .wrapping(Wrapping::None),
+        )
+        .width(Length::FillPortion(10))
+        .padding([0, 14])
+        .clip(true),
+        text(range)
+            .size(13)
+            .font(theme::FONT_MONO)
+            .color(theme::FG_2)
+            .width(150)
+            .wrapping(Wrapping::None),
+        text(format!("{dur_secs:.0} s"))
+            .size(12)
+            .font(theme::FONT_MONO)
+            .color(theme::MUTED)
+            .width(56)
+            .wrapping(Wrapping::None),
+        container(
+            text(&candidate.segment.reason)
+                .size(13)
+                .color(theme::MUTED)
+                .wrapping(Wrapping::None),
+        )
+        .width(Length::FillPortion(13))
+        .clip(true),
+    ]
+    .align_y(Vertical::Center)
+    .width(Length::Fill);
+
+    button(content)
+        .on_press(Message::ToggleCandidate(index))
+        .width(Length::Fill)
+        .height(46)
+        .padding([0, 12])
+        .style(theme::candidate_row_btn(is_sel))
+        .into()
+}
+
+// ---------------------------------------------------------------------------
+// 04 · Render (Trabajando)
+// ---------------------------------------------------------------------------
+
+fn render_view(state: &State) -> Element<'_, Message> {
+    if let Some(err) = &state.render_error {
+        let head = content_header("Renderizando", "Generando los clips elegidos.", None);
+        let mut actions = Row::new()
+            .spacing(8)
+            .push(primary_button(
+                "Reintentar",
+                state.can_generate().then_some(Message::Generate),
+            ))
+            .push(ghost_button(
+                "Volver a candidatos",
+                Some(Message::BackToCandidates),
+            ));
+        if !state.clips.is_empty() {
+            actions = actions.push(ghost_button(
+                "Ver clips terminados",
+                Some(Message::Navigate(Step::Clips)),
+            ));
+        }
+
+        let banner = error_banner("No se pudo completar el render", err, Some(actions.into()));
+        let body = container(column![banner].max_width(640))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .padding([6, 24]);
+        let foot = content_footer_only_hint(
+            "El MVP no tiene cancelación: podés reintentar o volver a los candidatos.",
+        );
+        return column![head, body, foot]
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into();
+    }
+
+    if state.screen == Screen::Working {
+        let head = content_header(
+            "Renderizando",
+            "Generando los clips elegidos. No cierres la ventana.",
+            None,
+        );
+
+        let (done, total) = match state.progress {
+            Some(Progress::Rendering { done, total }) => (done, total),
+            _ => (0, state.render_queue.len().max(1)),
+        };
+        let current_num = (done + 1).min(total.max(1));
+        let ratio = if total == 0 {
+            0.0
+        } else {
+            (done as f32 / total as f32).clamp(0.05, 1.0)
+        };
+
+        let mut pane_col = column![
+            container(
+                column![
+                    text("Progreso").size(12).color(theme::MUTED),
+                    text(format!("Renderizando {current_num} de {total}"))
+                        .size(17)
+                        .font(theme::FONT_SANS_MEDIUM)
+                        .color(theme::FG),
+                    container(
+                        progress_bar(0.0..=1.0, ratio)
+                            .girth(6)
+                            .style(theme::progress_style),
+                    )
+                    .padding([6, 0]),
+                ]
+                .spacing(6),
+            )
+            .width(Length::Fill)
+            .padding([16, 18])
+            .style(theme::card),
+        ]
+        .spacing(12)
+        .max_width(640);
+
+        if let Some(current) = state.render_queue.get(done) {
+            let dur = current.end_ms.saturating_sub(current.start_ms) as f64 / 1000.0;
+            pane_col = pane_col.push(
+                container(
+                    row![
+                        icons::loader(16.0, theme::ACCENT),
+                        column![
+                            text("Clip actual").size(12).color(theme::MUTED),
+                            text(&current.title)
+                                .size(15)
+                                .font(theme::FONT_SANS_MEDIUM)
+                                .color(theme::FG)
+                                .wrapping(Wrapping::None),
+                            text(format!(
+                                "{} – {} · {dur:.0} s",
+                                timestamp(current.start_ms),
+                                timestamp(current.end_ms)
+                            ))
+                            .size(13)
+                            .font(theme::FONT_MONO)
+                            .color(theme::MUTED),
+                        ]
+                        .spacing(3)
+                        .width(Length::Fill)
+                        .clip(true),
+                    ]
+                    .spacing(14)
+                    .align_y(Vertical::Center),
+                )
+                .width(Length::Fill)
+                .padding([16, 18])
+                .style(theme::card),
+            );
+        }
+
+        if !state.render_queue.is_empty() {
+            let mut queue_list = Column::new().spacing(4);
+            for (idx, seg) in state.render_queue.iter().enumerate() {
+                let is_current = idx == done;
+                let is_finished = idx < done;
+
+                let indicator: Element<'_, Message> = if is_finished {
+                    status_dot(theme::SUCCESS)
+                } else if is_current {
+                    icons::loader(12.0, theme::ACCENT).into()
+                } else {
+                    status_dot(theme::MUTED_2)
+                };
+
+                let title_color = if is_current {
+                    theme::FG
+                } else if is_finished {
+                    theme::FG_2
+                } else {
+                    theme::MUTED
+                };
+
+                let time_color = if is_finished || is_current {
+                    theme::MUTED
+                } else {
+                    theme::MUTED_2
+                };
+
+                queue_list = queue_list.push(
+                    container(
+                        row![
+                            indicator,
+                            container(
+                                text(format!("{} · {}", idx + 1, seg.title))
+                                    .size(13)
+                                    .color(title_color)
+                                    .wrapping(Wrapping::None),
+                            )
+                            .width(Length::Fill)
+                            .clip(true),
+                            text(format!(
+                                "{} – {}",
+                                timestamp(seg.start_ms),
+                                timestamp(seg.end_ms)
+                            ))
+                            .size(12)
+                            .font(theme::FONT_MONO)
+                            .color(time_color),
+                        ]
+                        .spacing(10)
+                        .align_y(Vertical::Center),
+                    )
+                    .padding([7, 10])
+                    .style(theme::queue_row(is_current)),
+                );
+            }
+
+            pane_col = pane_col.push(
+                column![
+                    text("Cola de clips").size(12).color(theme::MUTED),
+                    queue_list,
+                ]
+                .spacing(8),
+            );
+        }
+
+        let scroll = scrollable(container(pane_col).width(Length::Fill).padding([6, 24]))
+            .height(Length::Fill)
+            .style(theme::scroll_style);
+
+        return column![
+            head,
+            scroll,
+            content_footer_only_hint("El render continúa en segundo plano."),
+        ]
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into();
+    }
+
+    if !state.clips.is_empty() {
+        let head = content_header("Render", "El último lote ya terminó.", None);
+        let card = container(
+            column![
+                text("Estado").size(12).color(theme::MUTED),
+                row![
+                    status_dot(theme::SUCCESS),
+                    text(format!(
+                        "{} clip(s) renderizados sin errores",
+                        state.clips.len()
+                    ))
+                    .size(15)
+                    .font(theme::FONT_SANS_MEDIUM)
+                    .color(theme::FG),
+                ]
+                .spacing(8)
+                .align_y(Vertical::Center),
+                text(
+                    "Podés abrirlos en el paso Clips o volver a Candidatos para generar otro lote."
+                )
+                .size(13)
+                .color(theme::MUTED),
+            ]
+            .spacing(6),
+        )
+        .width(Length::Fill)
+        .max_width(640)
+        .padding([16, 18])
+        .style(theme::card);
+
+        let body = container(card)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .padding([6, 24]);
+        let foot = content_footer_split(
+            secondary_button("Volver a candidatos", Some(Message::BackToCandidates)),
+            primary_button_lg("Ver clips", Some(Message::Navigate(Step::Clips))),
+        );
+        return column![head, body, foot]
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into();
+    }
+
+    let head = content_header("Render", "No hay ningún render en curso.", None);
+    let next_step = if !state.candidates.is_empty() {
+        Step::Candidates
+    } else {
+        Step::Video
+    };
+    let next_label = if !state.candidates.is_empty() {
+        "Elegir candidatos"
+    } else {
+        "Elegir un video"
+    };
+    let empty = empty_state(
+        icons::video(26.0, theme::MUTED),
+        "Sin cola de render",
+        "Seleccioná los candidatos que quieras exportar y tocá Generar clips.",
+        Some(primary_button_lg(
+            next_label,
+            Some(Message::Navigate(next_step)),
+        )),
+    );
+    column![
+        head,
+        empty,
+        content_footer_only_hint("El render arranca cuando confirmás tu selección."),
+    ]
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .into()
+}
+
+// ---------------------------------------------------------------------------
+// 05 · Clips listos
+// ---------------------------------------------------------------------------
+
+fn clips_view(state: &State) -> Element<'_, Message> {
+    if state.clips.is_empty() {
+        let head = content_header("Clips", "Todavía no tenés clips.", None);
+        let cta = if state.prepared.is_some() {
+            primary_button_lg("Volver a candidatos", Some(Message::BackToCandidates))
+        } else {
+            primary_button_lg("Elegir un video", Some(Message::Navigate(Step::Video)))
+        };
+        let empty = empty_state(
+            icons::video(26.0, theme::MUTED),
+            "No hay clips todavía",
+            "Elegí candidatos y renderizá para generarlos.",
+            Some(cta),
+        );
+        let foot = content_footer_hint(
+            "Sin clips en esta sesión.",
+            secondary_button("Abrir carpeta", Some(Message::OpenClipsFolder)),
+        );
+        return column![head, empty, foot]
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into();
+    }
+
+    let count = state.clips.len();
+    let title = if count == 1 {
+        "1 clip listo".to_string()
+    } else {
+        format!("{count} clips listos")
+    };
+    let out = app::output_dir();
+
+    let head = container(
+        row![
+            column![
+                text(title)
+                    .size(22)
+                    .font(theme::FONT_SANS_SEMIBOLD)
+                    .color(theme::FG),
+                row![
+                    text("Guardados en ").size(13).color(theme::MUTED),
+                    text(out)
+                        .size(12)
+                        .font(theme::FONT_MONO)
+                        .color(theme::FG_2)
+                        .wrapping(Wrapping::None),
+                ]
+                .align_y(Vertical::Center),
+            ]
+            .spacing(3)
+            .width(Length::Fill)
+            .clip(true),
+            ghost_button("Nuevo video", (!state.is_busy()).then_some(Message::Reset),),
+        ]
+        .spacing(16)
+        .align_y(Vertical::Bottom),
+    )
+    .width(Length::Fill)
+    .padding([18, 24]);
+
+    let mut grid = Column::new().spacing(12);
+    let mut index = 0;
+    while index < state.clips.len() {
+        let left = clip_card(index + 1, &state.clips[index]);
+        let right: Element<'_, Message> = if let Some(second) = state.clips.get(index + 1) {
+            clip_card(index + 2, second)
+        } else {
+            space::Space::new().width(Length::Fill).into()
+        };
+        grid = grid.push(row![left, right].spacing(12).width(Length::Fill));
+        index += 2;
+    }
+
+    let scroll = scrollable(container(grid).width(Length::Fill).padding([4, 24]))
+        .height(Length::Fill)
+        .style(theme::scroll_style);
+
+    let left_action = if state.prepared.is_some() {
+        secondary_button("Volver a candidatos", Some(Message::BackToCandidates))
+    } else {
+        secondary_button("Elegir otro video", Some(Message::Reset))
+    };
+
+    let foot = content_footer_split(
+        left_action,
+        primary_button_lg("Abrir carpeta", Some(Message::OpenClipsFolder)),
+    );
+
+    column![head, scroll, foot]
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
+}
+
+fn clip_card(number: usize, clip: &freereels::model::Clip) -> Element<'_, Message> {
+    let range = format!("{} – {}", timestamp(clip.start_ms), timestamp(clip.end_ms));
+    container(
+        column![
+            text(format!("{number:02} · {}", clip.title))
+                .size(14)
+                .font(theme::FONT_SANS_SEMIBOLD)
+                .color(theme::FG)
+                .wrapping(Wrapping::None),
+            row![
+                text(format!("{:.0} s", clip.duration_secs))
+                    .size(12)
+                    .color(theme::MUTED),
+                text(range)
+                    .size(12)
+                    .font(theme::FONT_MONO)
+                    .color(theme::MUTED),
+            ]
+            .spacing(12),
+            text(&clip.path)
+                .size(11)
+                .font(theme::FONT_MONO)
+                .color(theme::MUTED_2)
+                .wrapping(Wrapping::None),
+        ]
+        .spacing(6)
+        .width(Length::Fill)
+        .clip(true),
+    )
+    .width(Length::Fill)
+    .padding([14, 16])
+    .style(theme::card)
+    .into()
+}
+
+// ---------------------------------------------------------------------------
+// Bloques reutilizables del sistema de diseño
+// ---------------------------------------------------------------------------
+
+fn content_header<'a>(
+    title: &'a str,
+    subtitle: &'a str,
+    right_action: Option<Element<'a, Message>>,
+) -> Element<'a, Message> {
+    let mut header_row = row![
+        column![
+            text(title)
+                .size(22)
+                .font(theme::FONT_SANS_SEMIBOLD)
+                .color(theme::FG),
+            text(subtitle).size(13).color(theme::MUTED),
+        ]
+        .spacing(3)
+        .width(Length::Fill),
+    ]
+    .spacing(16)
+    .align_y(Vertical::Bottom);
+
+    if let Some(action) = right_action {
+        header_row = header_row.push(action);
+    }
+
+    container(header_row)
+        .width(Length::Fill)
+        .padding([18, 24])
+        .into()
+}
+
+fn content_footer_hint<'a>(hint: &'a str, cta: Element<'a, Message>) -> Element<'a, Message> {
+    content_footer_split(text(hint).size(12).color(theme::MUTED).into(), cta)
+}
+
+fn content_footer_only_hint(hint: &str) -> Element<'_, Message> {
+    container(text(hint).size(12).color(theme::MUTED))
+        .width(Length::Fill)
+        .padding([14, 24])
+        .into()
+}
+
+fn content_footer_split<'a>(
+    left: Element<'a, Message>,
+    right: Element<'a, Message>,
+) -> Element<'a, Message> {
+    container(
+        row![left, space::horizontal(), right]
+            .spacing(16)
+            .align_y(Vertical::Center),
+    )
+    .width(Length::Fill)
+    .padding([12, 24])
+    .into()
+}
+
+fn empty_state<'a>(
+    icon: impl Into<Element<'a, Message>>,
+    title: &'a str,
+    subtitle: &'a str,
+    cta: Option<Element<'a, Message>>,
+) -> Element<'a, Message> {
+    let mut col = column![
+        container(icon)
+            .width(56)
+            .height(56)
+            .center_x(56)
+            .center_y(56)
+            .style(theme::empty_icon_box),
+        text(title)
+            .size(17)
+            .font(theme::FONT_SANS_SEMIBOLD)
+            .color(theme::FG),
+        container(
+            text(subtitle)
+                .size(13)
+                .color(theme::MUTED)
+                .align_x(Horizontal::Center),
+        )
+        .max_width(380),
+    ]
+    .spacing(8)
+    .align_x(Horizontal::Center);
+
+    if let Some(button_el) = cta {
+        col = col.push(container(button_el).padding([10, 0]));
+    }
+
+    container(col)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .padding(40)
+        .center_x(Length::Fill)
+        .center_y(Length::Fill)
+        .into()
+}
+
+fn error_banner<'a>(
+    title: &'a str,
+    copy: &'a str,
+    action: Option<Element<'a, Message>>,
+) -> Element<'a, Message> {
+    let mut body = column![
+        text(title)
+            .size(13)
+            .font(theme::FONT_SANS_SEMIBOLD)
+            .color(theme::FG),
+        text(copy).size(13).color(theme::FG_2),
+    ]
+    .spacing(3)
+    .width(Length::Fill);
+
+    if let Some(action_el) = action {
+        body = body.push(container(action_el).padding([6, 0]));
+    }
+
+    container(
+        row![
+            container(icons::alert_circle(16.0, theme::DANGER)).padding([2, 0]),
+            body,
+        ]
+        .spacing(11)
+        .align_y(Vertical::Top),
+    )
+    .width(Length::Fill)
+    .padding([13, 15])
+    .style(theme::error_banner)
+    .into()
+}
+
+fn setup_icon<'a>(icon: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
+    container(icon)
+        .width(34)
+        .height(34)
+        .center_x(34)
+        .center_y(34)
+        .style(theme::setup_icon_box)
+        .into()
+}
+
+fn status_dot(color: Color) -> Element<'static, Message> {
+    container(space::Space::new())
+        .width(8)
+        .height(8)
+        .style(theme::dot(color))
+        .into()
+}
+
+fn hline() -> Element<'static, Message> {
+    container(space::Space::new())
+        .width(Length::Fill)
+        .height(1)
+        .style(theme::divider)
+        .into()
+}
+
+fn primary_button(label: &str, on_press: Option<Message>) -> Element<'_, Message> {
+    button(
+        text(label)
+            .size(13)
+            .font(theme::FONT_SANS_SEMIBOLD)
+            .align_x(Horizontal::Center)
+            .align_y(Vertical::Center),
+    )
+    .on_press_maybe(on_press)
+    .height(30)
+    .padding([0, 14])
+    .style(theme::primary_btn)
+    .into()
+}
+
+fn primary_button_lg(label: &str, on_press: Option<Message>) -> Element<'_, Message> {
+    button(
+        text(label)
+            .size(14)
+            .font(theme::FONT_SANS_SEMIBOLD)
+            .align_x(Horizontal::Center)
+            .align_y(Vertical::Center),
+    )
+    .on_press_maybe(on_press)
+    .height(36)
+    .padding([0, 20])
+    .style(theme::primary_btn)
+    .into()
+}
+
+fn primary_button_lg_owned(label: String, on_press: Option<Message>) -> Element<'static, Message> {
+    button(
+        text(label)
+            .size(14)
+            .font(theme::FONT_SANS_SEMIBOLD)
+            .align_x(Horizontal::Center)
+            .align_y(Vertical::Center),
+    )
+    .on_press_maybe(on_press)
+    .height(36)
+    .padding([0, 20])
+    .style(theme::primary_btn)
+    .into()
+}
+
+fn secondary_button(label: &str, on_press: Option<Message>) -> Element<'_, Message> {
+    button(
+        text(label)
+            .size(13)
+            .font(theme::FONT_SANS_MEDIUM)
+            .align_x(Horizontal::Center)
+            .align_y(Vertical::Center),
+    )
+    .on_press_maybe(on_press)
+    .height(30)
+    .padding([0, 14])
+    .style(theme::secondary_btn)
+    .into()
+}
+
+fn ghost_button(label: &str, on_press: Option<Message>) -> Element<'_, Message> {
+    button(
+        text(label)
+            .size(13)
+            .font(theme::FONT_SANS_MEDIUM)
+            .align_x(Horizontal::Center)
+            .align_y(Vertical::Center),
+    )
+    .on_press_maybe(on_press)
+    .height(30)
+    .padding([0, 10])
+    .style(theme::ghost_btn)
+    .into()
+}
+
+/// Switch de 38×22 px (canvas `.switch`) con transición suave de color y thumb.
+fn animated_switch<'a>(
+    toggled: bool,
+    progress: f32,
+    label: &'a str,
+    on_toggle: impl Fn(bool) -> Message,
+) -> Element<'a, Message> {
+    let t = progress.clamp(0.0, 1.0);
+    let thumb_x = 3.0 + t * 16.0;
+    let thumb = container(space::Space::new())
+        .width(16)
+        .height(16)
+        .style(theme::switch_thumb);
+    let track = container(pin(thumb).x(thumb_x).y(3.0))
+        .width(38)
+        .height(22)
+        .style(theme::switch_track(t));
+
+    button(
+        row![track, text(label).size(13).color(theme::FG_2)]
+            .spacing(10)
+            .align_y(Vertical::Center),
+    )
+    .on_press(on_toggle(!toggled))
+    .padding(0)
+    .style(theme::switch_hit_btn)
+    .into()
+}
+
+/// `mm:ss` (o `hh:mm:ss` si supera una hora) para rangos y colas.
 fn timestamp(ms: u64) -> String {
-    let total = ms / 1000;
-    format!("{:02}:{:02}", total / 60, total % 60)
+    format_duration((ms / 1000) as f64)
+}
+
+fn format_duration(secs: f64) -> String {
+    let total = secs.round().max(0.0) as u64;
+    let hours = total / 3600;
+    let mins = (total % 3600) / 60;
+    let rem = total % 60;
+    if hours > 0 {
+        format!("{hours:02}:{mins:02}:{rem:02}")
+    } else {
+        format!("{mins:02}:{rem:02}")
+    }
 }

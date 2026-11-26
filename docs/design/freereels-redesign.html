@@ -1,0 +1,963 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FreeReels — propuesta de diseño</title>
+<style>
+  @font-face { font-family: "Instrument Sans"; src: url("fonts/InstrumentSans.ttf") format("truetype"); font-weight: 400 700; font-style: normal; font-display: block; }
+  @font-face { font-family: "Instrument Serif"; src: url("fonts/InstrumentSerif-Regular.ttf") format("truetype"); font-weight: 400; font-style: normal; font-display: block; }
+  @font-face { font-family: "Instrument Serif"; src: url("fonts/InstrumentSerif-Italic.ttf") format("truetype"); font-weight: 400; font-style: italic; font-display: block; }
+  @font-face { font-family: "JetBrains Mono"; src: url("fonts/JetBrainsMono.ttf") format("truetype"); font-weight: 100 800; font-style: normal; font-display: block; }
+
+  :root {
+    --canvas: #0b0a08;
+    --panel: #12110e;
+    --raised: #191713;
+    --raised-2: #221f19;
+    --line: #2a261f;
+    --line-soft: #1e1b16;
+    --text: #f4efe4;
+    --text-2: #a79f90;
+    --text-3: #6f6759;
+    --accent: #f0a24a;
+    --accent-2: #ffb866;
+    --accent-ink: #1b1206;
+    --accent-wash: rgba(240, 162, 74, 0.10);
+    --ok: #9bc49a;
+    --danger: #e2604c;
+    --serif: "Instrument Serif", Georgia, serif;
+    --sans: "Instrument Sans", -apple-system, "Segoe UI", sans-serif;
+    --mono: "JetBrains Mono", ui-monospace, "SF Mono", monospace;
+  }
+
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; background: #060605; color: var(--text); font-family: var(--sans); -webkit-font-smoothing: antialiased; }
+  body { padding: 40px; display: flex; flex-direction: column; align-items: center; gap: 34px; }
+  body.solo { padding: 0; display: block; width: 1360px; height: 860px; overflow: hidden; background: var(--canvas); }
+  body.solo .caption { display: none !important; }
+  body.solo .wrap { margin: 0 !important; }
+  body.solo .board { display: none !important; box-shadow: none; margin: 0; border: 0; border-radius: 0; }
+  body.solo .board.on { display: flex !important; }
+
+  .wrap { width: 1360px; }
+  .caption { display: flex; align-items: baseline; gap: 12px; margin: 0 0 10px 2px; }
+  .caption .n { font-family: var(--mono); font-size: 10px; letter-spacing: .14em; color: var(--accent); }
+  .caption .t { font-family: var(--mono); font-size: 10px; letter-spacing: .14em; text-transform: uppercase; color: var(--text-3); }
+  .caption .d { font-family: var(--sans); font-size: 12px; color: var(--text-2); margin-left: auto; }
+
+  .board {
+    width: 1360px; height: 860px; background: var(--canvas); overflow: hidden;
+    display: flex; flex-direction: column; position: relative;
+    border: 1px solid #24211b; border-radius: 12px;
+    box-shadow: 0 30px 80px rgba(0,0,0,.55);
+  }
+
+  /* ---------- chrome ---------- */
+  .titlebar { height: 34px; flex: 0 0 34px; display: flex; align-items: center; padding: 0 14px; border-bottom: 1px solid var(--line-soft); background: var(--canvas); position: relative; }
+  .traffic { display: flex; gap: 8px; }
+  .traffic i { width: 11px; height: 11px; border-radius: 50%; display: block; }
+  .traffic i:nth-child(1) { background: #ff5f57; }
+  .traffic i:nth-child(2) { background: #febc2e; }
+  .traffic i:nth-child(3) { background: #28c840; }
+  .titlebar .title { position: absolute; left: 0; right: 0; text-align: center; font-size: 11px; color: var(--text-3); letter-spacing: .01em; pointer-events: none; }
+  .titlebar .tr { margin-left: auto; font-family: var(--mono); font-size: 9px; color: var(--text-3); letter-spacing: .08em; }
+
+  .appbar { height: 56px; flex: 0 0 56px; display: flex; align-items: center; gap: 22px; padding: 0 18px 0 16px; border-bottom: 1px solid var(--line-soft); background: var(--canvas); }
+  .brand { display: flex; align-items: center; gap: 9px; flex: 0 0 auto; }
+  .mark { width: 22px; height: 22px; color: var(--accent); display: grid; place-items: center; }
+  .mark svg { width: 22px; height: 22px; }
+  .wordmark { font-family: var(--serif); font-size: 21px; line-height: 1; letter-spacing: -.01em; }
+  .ver { font-family: var(--mono); font-size: 8px; color: var(--text-3); align-self: flex-start; margin-top: 2px; }
+  .project { display: flex; align-items: center; gap: 9px; min-width: 0; }
+  .crumb { font-family: var(--mono); font-size: 9px; letter-spacing: .06em; color: var(--accent); border: 1px solid #4a3820; background: #1d1710; border-radius: 4px; padding: 3px 6px; white-space: nowrap; }
+  .ptitle { font-size: 12px; color: var(--text-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 290px; }
+  .appbar-actions { display: flex; align-items: center; gap: 10px; margin-left: auto; }
+  .iconbtn { width: 28px; height: 28px; display: grid; place-items: center; border: 1px solid var(--line); border-radius: 6px; color: var(--text-2); }
+  .iconbtn svg { width: 14px; height: 14px; }
+  .status-dot { display: inline-flex; align-items: center; gap: 5px; font-family: var(--mono); font-size: 8px; letter-spacing: .08em; color: var(--text-2); text-transform: uppercase; }
+  .status-dot i { width: 5px; height: 5px; border-radius: 50%; background: var(--ok); box-shadow: 0 0 0 3px rgba(155,196,154,.10); }
+
+  .body { height: 740px; flex: 1 1 auto; display: flex; min-height: 0; }
+
+  /* ---------- rail ---------- */
+  .rail { width: 72px; flex: 0 0 72px; border-right: 1px solid var(--line-soft); display: flex; flex-direction: column; align-items: center; padding: 12px 0 14px; gap: 3px; background: var(--canvas); }
+  .rail-item { width: 60px; height: 50px; border-radius: 7px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px; color: var(--text-3); position: relative; }
+  .rail-item svg { width: 16px; height: 16px; }
+  .rail-item .rl { font-size: 7.5px; line-height: 1; letter-spacing: .01em; }
+  .rail-item.on { color: var(--accent); background: var(--accent-wash); }
+  .rail-item.on .rl { color: var(--accent); }
+  .rail-item.on::before { content: ""; position: absolute; left: -6px; top: 10px; width: 2px; height: 30px; background: var(--accent); border-radius: 0 2px 2px 0; }
+  .rail-spacer { flex: 1; }
+
+  /* ---------- candidates panel ---------- */
+  .panel { width: 344px; flex: 0 0 344px; border-right: 1px solid var(--line-soft); background: var(--panel); display: flex; flex-direction: column; min-height: 0; }
+  .panel-head { padding: 17px 18px 13px; border-bottom: 1px solid var(--line-soft); display: flex; align-items: flex-end; gap: 10px; }
+  .panel-head .ht { font-family: var(--serif); font-size: 24px; line-height: .95; letter-spacing: -.01em; }
+  .panel-head .hs { font-size: 10.5px; color: var(--text-3); margin-top: 4px; }
+  .panel-head .count { margin-left: auto; font-family: var(--mono); font-size: 10px; color: var(--text-2); padding-bottom: 2px; }
+  .panel-head .count b { color: var(--accent); font-weight: 500; }
+  .cand-list { display: flex; flex-direction: column; }
+  .cand { height: 72px; flex: 0 0 72px; display: flex; align-items: center; gap: 9px; padding: 0 16px 0 15px; border-bottom: 1px solid var(--line-soft); position: relative; }
+  .cand.on { background: rgba(240, 162, 74, 0.055); }
+  .cand.active { background: rgba(240, 162, 74, 0.13); }
+  .cand.active::before { content: ""; position: absolute; left: 0; top: 0; bottom: 0; width: 2px; background: var(--accent); }
+  .cand.active .thumb { border-color: rgba(240, 162, 74, 0.5); }
+  .check { width: 16px; height: 16px; flex: 0 0 16px; border-radius: 4px; border: 1px solid #3b352b; display: grid; place-items: center; color: transparent; }
+  .check svg { width: 10px; height: 10px; }
+  .cand.on .check { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
+  .thumb { width: 42px; height: 60px; flex: 0 0 42px; border-radius: 4px; background-color: #241f18; background-size: cover; background-position: 50% 40%; border: 1px solid rgba(255,255,255,.06); filter: saturate(.86) brightness(.9); }
+  .cand:not(.on) .thumb { opacity: .55; filter: saturate(.5) brightness(.8); }
+  .cand-main { min-width: 0; flex: 1; }
+  .cand-title { font-size: 11.8px; line-height: 1.25; font-weight: 500; color: var(--text-2); display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+  .cand.on .cand-title { color: var(--text); }
+  .cand-meta { display: flex; align-items: center; gap: 7px; margin-top: 5px; font-family: var(--mono); font-size: 8.5px; color: var(--text-3); white-space: nowrap; }
+  .cand-meta .dur { color: var(--text-2); }
+  .cand-meta .sep { opacity: .4; }
+  .hook { text-align: right; flex: 0 0 24px; }
+  .hook b { display: block; font-family: var(--mono); font-size: 9.5px; font-weight: 500; color: var(--accent); }
+  .cand:not(.on) .hook b { color: var(--text-3); }
+  .hook span { display: block; font-family: var(--mono); font-size: 6.5px; letter-spacing: .1em; color: var(--text-3); margin-top: 2px; }
+  .panel-foot { margin-top: auto; border-top: 1px solid var(--line-soft); height: 44px; flex: 0 0 44px; display: flex; align-items: center; justify-content: space-between; padding: 0 18px; }
+  .linkish { font-size: 10.5px; color: var(--text-2); display: inline-flex; align-items: center; gap: 6px; }
+  .linkish svg { width: 12px; height: 12px; }
+  .linkish.accent { color: var(--accent); }
+
+  /* ---------- stage ---------- */
+  .stage { flex: 1; min-width: 0; display: flex; flex-direction: column; background: radial-gradient(120% 80% at 55% 0%, #13110d 0%, var(--canvas) 60%); }
+  .stage-head { height: 56px; flex: 0 0 56px; display: flex; align-items: center; gap: 10px; padding: 0 22px; border-bottom: 1px solid var(--line-soft); }
+  .stage-head .st { font-family: var(--serif); font-size: 22px; letter-spacing: -.01em; line-height: 1; }
+  .stage-head .sm { font-family: var(--mono); font-size: 8.5px; color: var(--text-3); letter-spacing: .04em; margin-top: 3px; }
+  .stage-head .right { margin-left: auto; display: flex; align-items: center; gap: 8px; }
+  .stage-body { flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center; gap: 28px; padding: 16px 22px 10px; }
+  .clip-info { width: 248px; flex: 0 0 248px; }
+  .eyebrow { font-family: var(--mono); font-size: 8.5px; letter-spacing: .14em; color: var(--accent); text-transform: uppercase; }
+  .clip-title { font-family: var(--serif); font-size: 29px; line-height: 1.06; letter-spacing: -.01em; margin: 8px 0 10px; }
+  .clip-meta { display: flex; align-items: center; gap: 8px; font-family: var(--mono); font-size: 9px; color: var(--text-2); }
+  .clip-meta .box { border: 1px solid var(--line); border-radius: 3px; padding: 3px 5px; color: var(--text-2); }
+  .quote { font-size: 11.5px; line-height: 1.5; color: var(--text-2); margin: 14px 0 0; border-left: 1px solid #3d3427; padding-left: 11px; }
+  .tags { display: flex; gap: 6px; margin-top: 14px; }
+  .tag { font-family: var(--mono); font-size: 8px; letter-spacing: .06em; text-transform: uppercase; color: var(--text-2); border: 1px solid var(--line); border-radius: 999px; padding: 3px 7px; }
+  .tag.hot { color: var(--accent); border-color: #4a3820; background: #1d1710; }
+  .clip-actions { display: flex; align-items: center; gap: 8px; margin-top: 18px; }
+
+  .preview-col { flex: 0 0 246px; display: flex; flex-direction: column; align-items: center; }
+  .frame { width: 246px; height: 437px; border-radius: 10px; border: 1px solid #373126; overflow: hidden; position: relative; background: #1b1712 url("assets/woman.jpg") 64% 34% / cover no-repeat; box-shadow: 0 18px 44px rgba(0,0,0,.5); }
+  .frame::after { content: ""; position: absolute; inset: 0; background: linear-gradient(180deg, rgba(0,0,0,.22), transparent 22%, transparent 62%, rgba(0,0,0,.65)); }
+  .frame .tagtop { position: absolute; top: 10px; left: 10px; z-index: 2; font-family: var(--mono); font-size: 7.5px; letter-spacing: .08em; color: rgba(255,255,255,.8); background: rgba(10,9,7,.6); border: 1px solid rgba(255,255,255,.14); border-radius: 3px; padding: 3px 5px; }
+  .guides { position: absolute; inset: 14px; z-index: 2; }
+  .guides i { position: absolute; width: 13px; height: 13px; border: 1px solid rgba(255,255,255,.55); }
+  .guides i:nth-child(1) { top: 0; left: 0; border-right: 0; border-bottom: 0; }
+  .guides i:nth-child(2) { top: 0; right: 0; border-left: 0; border-bottom: 0; }
+  .guides i:nth-child(3) { bottom: 0; left: 0; border-right: 0; border-top: 0; }
+  .guides i:nth-child(4) { bottom: 0; right: 0; border-left: 0; border-top: 0; }
+  .subtitle { position: absolute; z-index: 3; left: 16px; right: 16px; bottom: 26px; text-align: center; font-size: 16px; line-height: 1.24; font-weight: 600; letter-spacing: -.005em; color: #fff; text-shadow: 0 2px 5px rgba(0,0,0,.85), 0 0 1px #000; }
+  .subtitle em { font-style: normal; color: var(--accent-2); }
+  .preview-cap { font-family: var(--mono); font-size: 8px; letter-spacing: .06em; color: var(--text-3); margin-top: 10px; }
+
+  /* ---------- episode map ---------- */
+  .map { flex: 0 0 92px; border-top: 1px solid var(--line-soft); padding: 10px 22px 8px; }
+  .map-head { display: flex; align-items: baseline; justify-content: space-between; }
+  .map-head .l { font-family: var(--mono); font-size: 7.5px; letter-spacing: .14em; color: var(--text-3); text-transform: uppercase; }
+  .map-head .r { font-family: var(--mono); font-size: 8px; color: var(--text-3); }
+  .map-head .r b { color: var(--text-2); font-weight: 400; }
+  .strip { position: relative; height: 34px; margin-top: 7px; border-radius: 3px; overflow: hidden; border: 1px solid #2b251c; display: flex; }
+  .strip .f { flex: 1; background-image: url("assets/woman.jpg"); background-size: cover; background-position: 50% 35%; filter: brightness(.34) saturate(.55); border-right: 1px solid rgba(0,0,0,.35); }
+  .strip .f:nth-child(3n) { background-image: url("assets/mic.jpg"); }
+  .band { position: absolute; top: 0; bottom: 0; border-left: 1px solid rgba(240,162,74,.9); border-right: 1px solid rgba(240,162,74,.9); background: rgba(240,162,74,.15); }
+  .band.sel { background: rgba(240,162,74,.30); }
+  .band.active { border-color: #f4efe4; }
+  .band .num { position: absolute; top: -1px; left: 2px; font-family: var(--mono); font-size: 6px; color: #1b1206; background: var(--accent); padding: 0 2px; line-height: 9px; border-radius: 0 0 2px 0; }
+  .playhead { position: absolute; top: -3px; bottom: -3px; width: 1px; background: #f4efe4; z-index: 4; }
+  .playhead::before { content: ""; position: absolute; top: 0; left: -3px; border-left: 3.5px solid transparent; border-right: 3.5px solid transparent; border-top: 5px solid #f4efe4; }
+  .ruler { display: flex; justify-content: space-between; margin-top: 4px; font-family: var(--mono); font-size: 7px; color: #5b5448; }
+
+  /* ---------- inspector ---------- */
+  .inspector { width: 300px; flex: 0 0 300px; border-left: 1px solid var(--line-soft); background: var(--panel); display: flex; flex-direction: column; min-height: 0; }
+  .insp-head { height: 54px; flex: 0 0 54px; padding: 15px 18px 0; border-bottom: 1px solid var(--line-soft); display: flex; align-items: flex-start; gap: 8px; }
+  .insp-head .it { font-family: var(--serif); font-size: 22px; line-height: .95; }
+  .insp-head .is { font-family: var(--mono); font-size: 8px; color: var(--text-3); margin-top: 4px; }
+  .insp-scroll { padding: 12px 18px 0; flex: 1; min-height: 0; }
+  .sec-label { font-family: var(--mono); font-size: 7.5px; letter-spacing: .14em; color: var(--text-3); text-transform: uppercase; margin: 10px 0 6px; }
+  .frow { display: flex; align-items: center; justify-content: space-between; min-height: 28px; gap: 8px; }
+  .frow .fl { font-size: 11px; color: var(--text-2); }
+  .frow .fv { font-family: var(--mono); font-size: 8.5px; color: var(--text); text-align: right; }
+  .frow .fv.muted { color: var(--text-2); }
+  .divider { height: 1px; background: var(--line-soft); margin: 11px 0 2px; }
+  .seg { display: flex; background: #0e0d0b; border: 1px solid var(--line); border-radius: 6px; padding: 2px; gap: 2px; }
+  .seg div { flex: 1; text-align: center; font-size: 9.5px; color: var(--text-3); padding: 4px 2px; border-radius: 4px; }
+  .seg div.on { background: var(--raised-2); color: var(--text); box-shadow: 0 1px 0 rgba(0,0,0,.4); }
+  .seg div small { display: block; font-family: var(--mono); font-size: 6px; letter-spacing: .08em; color: var(--text-3); margin-top: 1px; }
+  .switch { width: 26px; height: 15px; border-radius: 999px; background: var(--accent); position: relative; flex: 0 0 26px; }
+  .switch::after { content: ""; position: absolute; width: 11px; height: 11px; border-radius: 50%; background: var(--accent-ink); top: 2px; right: 2px; }
+  .switch.off { background: #332e26; }
+  .switch.off::after { left: 2px; right: auto; background: #7c7466; }
+  .chips { display: flex; gap: 5px; }
+  .chip { flex: 1; text-align: center; font-size: 9px; color: var(--text-3); border: 1px solid var(--line); border-radius: 5px; padding: 5px 2px; background: #0e0d0b; }
+  .chip.on { color: var(--accent); border-color: #4a3820; background: #1d1710; }
+  .slider { height: 14px; display: flex; align-items: center; gap: 7px; }
+  .slider .track { flex: 1; height: 2px; background: #332e26; border-radius: 2px; position: relative; }
+  .slider .track::before { content: ""; position: absolute; left: 0; top: 0; bottom: 0; width: 58%; background: var(--accent); border-radius: 2px; }
+  .slider .knob { position: absolute; left: 58%; top: 50%; width: 8px; height: 8px; border-radius: 50%; background: var(--accent); transform: translate(-50%, -50%); box-shadow: 0 0 0 3px rgba(240,162,74,.12); }
+  .slider .v { font-family: var(--mono); font-size: 8px; color: var(--text-2); }
+  .path { display: flex; align-items: center; gap: 6px; font-family: var(--mono); font-size: 8px; color: var(--text-2); background: #0e0d0b; border: 1px solid var(--line); border-radius: 5px; padding: 6px 7px; }
+  .path svg { width: 11px; height: 11px; color: var(--text-3); flex: 0 0 11px; }
+  .path span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .insp-foot { padding: 12px 18px 14px; border-top: 1px solid var(--line-soft); background: var(--panel); }
+  .estimate { display: flex; justify-content: space-between; font-family: var(--mono); font-size: 8px; color: var(--text-3); margin-bottom: 8px; }
+  .estimate b { color: var(--text-2); font-weight: 400; }
+
+  /* ---------- buttons ---------- */
+  .btn { display: inline-flex; align-items: center; justify-content: center; gap: 6px; border-radius: 6px; font-family: var(--sans); font-size: 10.5px; font-weight: 600; letter-spacing: .005em; height: 30px; padding: 0 11px; border: 1px solid transparent; white-space: nowrap; }
+  .btn svg { width: 12px; height: 12px; }
+  .btn.primary { background: var(--accent); color: var(--accent-ink); }
+  .btn.ghost { background: transparent; color: var(--text-2); border-color: var(--line); }
+  .btn.ghost:hover { color: var(--text); border-color: #3b352b; }
+  .btn.big { width: 100%; height: 40px; font-size: 12px; border-radius: 7px; }
+  .btn.tiny { height: 24px; padding: 0 9px; font-size: 9.5px; border-radius: 5px; }
+  .btn.text { background: transparent; color: var(--text-2); padding: 0 2px; height: 22px; font-weight: 500; }
+  .btn.text:hover { color: var(--text); }
+  .btn.text.accent { color: var(--accent); }
+
+  /* ---------- status bar ---------- */
+  .statusbar { height: 30px; flex: 0 0 30px; border-top: 1px solid var(--line-soft); background: #090806; display: flex; align-items: center; gap: 14px; padding: 0 16px; font-family: var(--mono); font-size: 8px; color: var(--text-3); letter-spacing: .02em; }
+  .statusbar .items { display: flex; align-items: center; gap: 12px; }
+  .statusbar .si { display: inline-flex; align-items: center; gap: 5px; }
+  .statusbar .si i { width: 4px; height: 4px; border-radius: 50%; background: var(--ok); }
+  .statusbar .si i.warn { background: var(--accent); }
+  .statusbar .si i.err { background: var(--danger); }
+  .statusbar .right { margin-left: auto; display: flex; align-items: center; gap: 12px; }
+  .statusbar b { color: var(--text-2); font-weight: 400; }
+
+  /* ---------- setup ---------- */
+  .setup-body { height: 796px; display: flex; min-height: 0; }
+  .setup-left { width: 780px; flex: 0 0 780px; padding: 30px 58px 26px; position: relative; background: radial-gradient(90% 70% at 20% 10%, #17130d 0%, var(--canvas) 62%); display: flex; flex-direction: column; overflow: hidden; }
+  .setup-left::after { content: ""; position: absolute; right: -160px; top: -120px; width: 520px; height: 520px; border-radius: 50%; background: radial-gradient(circle, rgba(240,162,74,.10), transparent 65%); pointer-events: none; }
+  .setup-brand { display: flex; align-items: center; gap: 9px; position: relative; z-index: 2; }
+  .setup-eyebrow { margin-top: 74px; font-family: var(--mono); font-size: 8.5px; letter-spacing: .16em; text-transform: uppercase; color: var(--accent); display: flex; align-items: center; gap: 9px; }
+  .setup-eyebrow::before { content: ""; width: 18px; height: 1px; background: var(--accent); }
+  .setup-h1 { font-family: var(--serif); font-size: 60px; line-height: 1.01; letter-spacing: -.02em; margin: 14px 0 0; max-width: 610px; position: relative; z-index: 2; }
+  .setup-h1 em { font-style: italic; color: var(--accent); }
+  .setup-sub { margin-top: 18px; max-width: 430px; font-size: 13.5px; line-height: 1.55; color: var(--text-2); position: relative; z-index: 2; }
+  .steps { display: flex; gap: 0; margin-top: 30px; position: relative; z-index: 2; }
+  .step { display: flex; align-items: center; gap: 8px; padding-right: 22px; margin-right: 22px; border-right: 1px solid var(--line); }
+  .step:last-child { border-right: 0; margin-right: 0; padding-right: 0; }
+  .step .n { font-family: var(--mono); font-size: 8px; color: var(--text-3); }
+  .step .l { font-size: 10.5px; color: var(--text-3); }
+  .step.on .n { color: var(--accent); }
+  .step.on .l { color: var(--text); }
+  .contact { margin-top: auto; display: flex; align-items: flex-end; gap: 12px; position: relative; z-index: 2; }
+  .contact .col { display: flex; flex-direction: column; gap: 7px; }
+  .contact .shot { width: 112px; height: 199px; border-radius: 7px; border: 1px solid #373126; background-size: cover; background-position: 50% 35%; filter: saturate(.9) brightness(.92); position: relative; overflow: hidden; box-shadow: 0 12px 30px rgba(0,0,0,.4); }
+  .contact .shot::after { content: ""; position: absolute; inset: 0; background: linear-gradient(180deg, transparent 55%, rgba(0,0,0,.55)); }
+  .contact .shot .cap { position: absolute; left: 7px; bottom: 7px; z-index: 2; font-family: var(--mono); font-size: 7px; color: rgba(255,255,255,.8); }
+  .contact .shot .badge { position: absolute; top: 7px; left: 7px; z-index: 2; font-family: var(--mono); font-size: 6px; letter-spacing: .1em; color: var(--accent-ink); background: var(--accent); border-radius: 2px; padding: 2px 4px; }
+  .contact .shot .sub { position: absolute; left: 7px; right: 7px; bottom: 22px; z-index: 2; text-align: center; font-size: 8px; line-height: 1.25; font-weight: 600; color: #fff; text-shadow: 0 1px 3px #000; }
+  .contact .note { font-family: var(--mono); font-size: 7.5px; letter-spacing: .05em; color: var(--text-3); padding-bottom: 2px; }
+
+  .setup-right { flex: 1; border-left: 1px solid var(--line-soft); background: var(--panel); padding: 76px 52px 26px; display: flex; flex-direction: column; }
+  .setup-card-title { font-family: var(--serif); font-size: 32px; line-height: 1; letter-spacing: -.01em; }
+  .setup-card-sub { font-size: 11.5px; color: var(--text-3); margin-top: 7px; }
+  .conns { margin-top: 26px; border-top: 1px solid var(--line-soft); }
+  .conn { min-height: 84px; border-bottom: 1px solid var(--line-soft); display: flex; align-items: center; gap: 12px; }
+  .conn-icon { width: 30px; height: 30px; flex: 0 0 30px; border-radius: 7px; border: 1px solid var(--line); background: #0e0d0b; display: grid; place-items: center; color: var(--text-2); }
+  .conn-icon svg { width: 14px; height: 14px; }
+  .conn-main { flex: 1; min-width: 0; }
+  .conn-title { font-size: 12.5px; font-weight: 600; color: var(--text); display: flex; align-items: center; gap: 7px; }
+  .conn-sub { font-family: var(--mono); font-size: 8px; color: var(--text-3); margin-top: 4px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .okpill { display: inline-flex; align-items: center; gap: 4px; font-family: var(--mono); font-size: 7px; letter-spacing: .06em; text-transform: uppercase; color: var(--ok); border: 1px solid rgba(155,196,154,.25); background: rgba(155,196,154,.07); border-radius: 999px; padding: 2px 5px; }
+  .okpill i { width: 4px; height: 4px; border-radius: 50%; background: var(--ok); }
+  .optpill { font-family: var(--mono); font-size: 7px; letter-spacing: .06em; text-transform: uppercase; color: var(--text-3); border: 1px solid var(--line); border-radius: 999px; padding: 2px 5px; }
+  .conn-action { margin-left: auto; }
+  .toggle-row { margin-top: 18px; display: flex; align-items: center; gap: 12px; }
+  .toggle-row .tm { flex: 1; }
+  .toggle-row .tt { font-size: 11px; color: var(--text-2); }
+  .toggle-row .ts { font-size: 9px; color: var(--text-3); margin-top: 3px; }
+  .privacy { margin-top: 22px; border: 1px solid var(--line); background: #0e0d0b; border-radius: 7px; padding: 11px 12px; display: flex; gap: 10px; align-items: flex-start; }
+  .privacy .pi { width: 24px; height: 24px; flex: 0 0 24px; border-radius: 50%; border: 1px solid #3a3226; display: grid; place-items: center; color: var(--accent); }
+  .privacy .pi svg { width: 12px; height: 12px; }
+  .privacy .pt { font-size: 10.5px; font-weight: 600; color: var(--text-2); }
+  .privacy .ps { font-size: 9px; line-height: 1.45; color: var(--text-3); margin-top: 3px; }
+  .setup-cta { margin-top: auto; }
+  .setup-cta .hint { font-family: var(--mono); font-size: 7.5px; color: var(--text-3); text-align: center; margin-top: 8px; }
+  .setup-link { margin-top: 12px; display: flex; justify-content: center; }
+
+  /* ---------- clips ---------- */
+  .cliprow { height: 74px; flex: 0 0 74px; border-bottom: 1px solid var(--line-soft); display: flex; align-items: center; gap: 10px; padding: 0 16px 0 15px; position: relative; }
+  .cliprow.on { background: var(--accent-wash); }
+  .cliprow.on::before { content: ""; position: absolute; left: 0; top: 0; bottom: 0; width: 2px; background: var(--accent); }
+  .cliprow .done { width: 16px; height: 16px; flex: 0 0 16px; border-radius: 50%; background: rgba(155,196,154,.12); border: 1px solid rgba(155,196,154,.35); color: var(--ok); display: grid; place-items: center; }
+  .cliprow .done svg { width: 9px; height: 9px; }
+  .cliprow .ct { font-size: 11.5px; color: var(--text-2); line-height: 1.25; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+  .cliprow.on .ct { color: var(--text); }
+  .cliprow .cm { font-family: var(--mono); font-size: 8px; color: var(--text-3); margin-top: 4px; }
+  .cliprow .sz { margin-left: auto; font-family: var(--mono); font-size: 8px; color: var(--text-3); text-align: right; }
+  .cliprow .sz b { display: block; color: var(--ok); font-weight: 400; font-size: 7px; letter-spacing: .06em; text-transform: uppercase; margin-top: 3px; }
+
+  .grid-wrap { flex: 1; padding: 18px 22px 14px; display: flex; align-items: flex-start; justify-content: center; }
+  .clip-grid { display: grid; grid-template-columns: repeat(3, 146px); gap: 18px 20px; }
+  .clip-card { width: 146px; }
+  .clip-card .cc-thumb { width: 146px; height: 259px; border-radius: 8px; border: 1px solid #373126; background-size: cover; background-position: 50% 35%; position: relative; overflow: hidden; box-shadow: 0 10px 26px rgba(0,0,0,.35); }
+  .clip-card .cc-thumb::after { content: ""; position: absolute; inset: 0; background: linear-gradient(180deg, rgba(0,0,0,.12), transparent 40%, rgba(0,0,0,.45)); }
+  .clip-card .du { position: absolute; top: 7px; right: 7px; z-index: 2; font-family: var(--mono); font-size: 7px; color: rgba(255,255,255,.85); background: rgba(10,9,7,.65); border: 1px solid rgba(255,255,255,.12); border-radius: 3px; padding: 2px 4px; }
+  .clip-card .play { position: absolute; left: 50%; top: 50%; transform: translate(-50%,-50%); z-index: 2; width: 28px; height: 28px; border-radius: 50%; background: rgba(10,9,7,.55); border: 1px solid rgba(255,255,255,.25); display: grid; place-items: center; color: rgba(255,255,255,.85); }
+  .clip-card .play svg { width: 11px; height: 11px; margin-left: 1px; }
+  .clip-card .cc-t { font-size: 10.5px; line-height: 1.25; color: var(--text); margin-top: 7px; height: 26px; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+  .clip-card .cc-m { display: flex; align-items: center; justify-content: space-between; margin-top: 3px; font-family: var(--mono); font-size: 7px; color: var(--text-3); }
+  .clip-card .cc-m b { color: var(--ok); font-weight: 400; letter-spacing: .05em; text-transform: uppercase; font-size: 6.5px; }
+
+  .summary { padding: 18px 18px 0; flex: 1; }
+  .stat { display: flex; align-items: flex-end; gap: 10px; padding: 2px 0 12px; border-bottom: 1px solid var(--line-soft); }
+  .stat .n { font-family: var(--serif); font-size: 50px; line-height: .8; letter-spacing: -.02em; }
+  .stat .l { font-family: var(--mono); font-size: 7.5px; letter-spacing: .1em; text-transform: uppercase; color: var(--text-3); padding-bottom: 2px; }
+  .stat .u { margin-left: auto; font-family: var(--mono); font-size: 8px; color: var(--text-3); padding-bottom: 2px; }
+  .successrow { display: flex; align-items: center; gap: 7px; margin: 12px 0 0; font-size: 10px; color: var(--text-2); }
+  .successrow i { width: 5px; height: 5px; border-radius: 50%; background: var(--ok); box-shadow: 0 0 0 3px rgba(155,196,154,.10); }
+  .batchbar { margin-top: auto; display: grid; grid-template-columns: repeat(3, 1fr); border-top: 1px solid var(--line-soft); }
+  .batchbar div { padding: 11px 0 11px 16px; border-right: 1px solid var(--line-soft); }
+  .batchbar div:last-child { border-right: 0; }
+  .batchbar b { display: block; font-family: var(--serif); font-size: 18px; line-height: 1; font-weight: 400; }
+  .batchbar span { display: block; font-family: var(--mono); font-size: 6.5px; letter-spacing: .1em; text-transform: uppercase; color: var(--text-3); margin-top: 4px; }
+
+  @media (prefers-reduced-motion: no-preference) { }
+</style>
+</head>
+<body>
+
+<!-- ============================================================ -->
+<!-- 01 · PRIMER ARRANQUE                                          -->
+<!-- ============================================================ -->
+<div class="wrap" data-caption="01">
+  <div class="caption"><span class="n">01</span><span class="t">Primer arranque</span><span class="d">Conectar. Una sola vez.</span></div>
+  <div class="board on" id="board-setup">
+    <div class="titlebar">
+      <div class="traffic"><i></i><i></i><i></i></div>
+      <div class="title">FreeReels</div>
+      <div class="tr">v0.1.0</div>
+    </div>
+
+    <div class="setup-body">
+      <div class="setup-left">
+        <div class="setup-brand">
+          <div class="mark">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="7" y="2.5" width="10" height="19" rx="2.5"/><path d="M7 8h10M7 16h10"/></svg>
+          </div>
+          <div class="wordmark">FreeReels</div>
+          <div class="ver">0.1</div>
+        </div>
+
+        <div class="setup-eyebrow">Open source · local first</div>
+        <h1 class="setup-h1">Tu sala de corte,<br><em>en tu máquina.</em></h1>
+        <p class="setup-sub">Convertí entrevistas y podcasts en clips verticales con subtítulos quemados. Sin subir nada a la nube, sin cuentas, sin esperar turnos.</p>
+
+        <div class="steps">
+          <div class="step on"><span class="n">01</span><span class="l">Conectar</span></div>
+          <div class="step"><span class="n">02</span><span class="l">Elegir video</span></div>
+          <div class="step"><span class="n">03</span><span class="l">Generar clips</span></div>
+        </div>
+
+        <div class="contact">
+          <div class="col">
+            <div class="shot" style="background-image:url('assets/woman.jpg'); background-position:66% 30%;">
+              <div class="badge">01</div>
+              <div class="sub">el problema no era<br>el contenido</div>
+              <div class="cap">00:14</div>
+            </div>
+          </div>
+          <div class="col">
+            <div class="shot" style="background-image:url('assets/woman.jpg'); background-position:28% 72%;">
+              <div class="badge">02</div>
+              <div class="cap">00:32</div>
+            </div>
+          </div>
+          <div class="col">
+            <div class="shot" style="background-image:url('assets/mic.jpg'); background-position:58% 40%;">
+              <div class="badge">03</div>
+              <div class="sub">una sola luz<br>alcanza</div>
+              <div class="cap">01:07</div>
+            </div>
+          </div>
+          <div class="col">
+            <div class="shot" style="background-image:url('assets/woman.jpg'); background-position:80% 60%;">
+              <div class="badge">04</div>
+              <div class="cap">01:58</div>
+            </div>
+          </div>
+          <div class="note">9:16 · subtítulos<br>quemados · 1080p</div>
+        </div>
+      </div>
+
+      <div class="setup-right">
+        <div class="setup-card-title">Prepará el estudio</div>
+        <div class="setup-card-sub">Tres conexiones y arrancamos.</div>
+
+        <div class="conns">
+          <div class="conn">
+            <div class="conn-icon">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10v2a7 7 0 0 0 14 0v-2M12 19v3"/></svg>
+            </div>
+            <div class="conn-main">
+              <div class="conn-title">Transcripción <span class="okpill"><i></i>Conectado</span></div>
+              <div class="conn-sub">AssemblyAI · sk_live_••••••••4f2a</div>
+            </div>
+            <div class="conn-action"><button class="btn text">Cambiar</button></div>
+          </div>
+
+          <div class="conn">
+            <div class="conn-icon">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="M7 4v16M17 4v16M2 9h5M2 15h5M17 9h5M17 15h5"/></svg>
+            </div>
+            <div class="conn-main">
+              <div class="conn-title">Motor de video <span class="okpill"><i></i>Listo</span></div>
+              <div class="conn-sub">ffmpeg 7.1 · descargado y verificado</div>
+            </div>
+            <div class="conn-action"><button class="btn text">Verificar</button></div>
+          </div>
+
+          <div class="conn">
+            <div class="conn-icon">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M21 11.5a8.4 8.4 0 0 1-9 8.4 9.6 9.6 0 0 1-3.8-.8L3 21l1.9-4.7A8.4 8.4 0 1 1 21 11.5Z"/></svg>
+            </div>
+            <div class="conn-main">
+              <div class="conn-title">Selección con ChatGPT <span class="optpill">Opcional</span></div>
+              <div class="conn-sub">Usá tu suscripción, sin API key</div>
+            </div>
+            <div class="conn-action"><button class="btn ghost tiny">Conectar</button></div>
+          </div>
+        </div>
+
+        <div class="toggle-row">
+          <div class="tm">
+            <div class="tt">Usar ChatGPT para elegir los candidatos</div>
+            <div class="ts">Si no, elegimos por heurística local. Nunca sale el video de tu máquina.</div>
+          </div>
+          <div class="switch off"></div>
+        </div>
+
+        <div class="privacy">
+          <div class="pi"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="10" width="16" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/></svg></div>
+          <div>
+            <div class="pt">Nada sale de tu máquina</div>
+            <div class="ps">La key vive en el llavero del sistema. El video se procesa localmente con ffmpeg; AssemblyAI solo recibe el audio para transcribir.</div>
+          </div>
+        </div>
+
+        <div class="setup-cta">
+          <button class="btn primary big">Elegir un video</button>
+          <div class="hint">Después podés cambiarlo. Nada se sube hasta que lo pidas.</div>
+          <div class="setup-link"><button class="btn text accent" style="font-size:9.5px;">¿Cómo consigo una key de AssemblyAI?</button></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="statusbar">
+      <div class="items"><span class="si"><i></i>Todo queda en tu máquina</span><span>sin cuentas · sin nube</span></div>
+      <div class="right"><span>FreeReels</span><b>v0.1.0</b></div>
+    </div>
+  </div>
+</div>
+
+<!-- ============================================================ -->
+<!-- 02 · MESA DE TRABAJO                                          -->
+<!-- ============================================================ -->
+<div class="wrap" data-caption="02">
+  <div class="caption"><span class="n">02</span><span class="t">Mesa de trabajo</span><span class="d">Elegir momentos. Ver el encuadre. Generar.</span></div>
+  <div class="board" id="board-work">
+    <div class="titlebar">
+      <div class="traffic"><i></i><i></i><i></i></div>
+      <div class="title">EP. 042 — Cómo contar historias que se quedan</div>
+      <div class="tr">LOCAL</div>
+    </div>
+
+    <div class="appbar">
+      <div class="brand">
+        <div class="mark">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="7" y="2.5" width="10" height="19" rx="2.5"/><path d="M7 8h10M7 16h10"/></svg>
+        </div>
+        <div class="wordmark">FreeReels</div>
+        <div class="ver">0.1</div>
+      </div>
+      <div class="project"><span class="crumb">EP. 042</span><span class="ptitle">Cómo contar historias que se quedan</span></div>
+      <div class="appbar-actions">
+        <div class="status-dot"><i></i>listo</div>
+      </div>
+    </div>
+
+    <div class="body">
+      <div class="rail">
+        <div class="rail-item" title="Fuente">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="M7 4v16M17 4v16M2 9h5M2 15h5M17 9h5M17 15h5"/></svg>
+          <span class="rl">Fuente</span>
+        </div>
+        <div class="rail-item on" title="Candidatos">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="m3 6 2 2 4-4"/><path d="M13 6h8"/><path d="m3 14 2 2 4-4"/><path d="M13 14h8"/><path d="M3 20h18"/></svg>
+          <span class="rl">Candidatos</span>
+        </div>
+        <div class="rail-item" title="Clips">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
+          <span class="rl">Clips</span>
+        </div>
+        <div class="rail-spacer"></div>
+        <div class="rail-item" title="Ajustes">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h7M15 6h5M4 12h3M11 12h9M4 18h9M17 18h3"/><circle cx="13" cy="6" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="15" cy="18" r="2"/></svg>
+        </div>
+        <div class="rail-item" title="Ayuda">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M9.5 9a2.5 2.5 0 1 1 4 2c-.9.7-1.5 1.2-1.5 2.2"/><path d="M12 17h.01"/></svg>
+        </div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-head">
+          <div>
+            <div class="ht">Candidatos</div>
+            <div class="hs">Elegí los momentos que querés convertir</div>
+          </div>
+          <div class="count"><b>6</b> / 8</div>
+        </div>
+
+        <div class="cand-list">
+          <div class="cand on active">
+            <div class="check"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="m4 12 5 5L20 6"/></svg></div>
+            <div class="thumb" style="background-image:url('assets/woman.jpg'); background-position:64% 28%;"></div>
+            <div class="cand-main">
+              <div class="cand-title">El día que casi cerramos el estudio</div>
+              <div class="cand-meta"><span>00:14:32 → 00:15:18</span><span class="sep">·</span><span class="dur">46 s</span></div>
+            </div>
+            <div class="hook"><b>9.1</b><span>HOOK</span></div>
+          </div>
+
+          <div class="cand on">
+            <div class="check"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="m4 12 5 5L20 6"/></svg></div>
+            <div class="thumb" style="background-image:url('assets/woman.jpg'); background-position:30% 58%;"></div>
+            <div class="cand-main">
+              <div class="cand-title">Por qué el primer minuto decide todo</div>
+              <div class="cand-meta"><span>00:03:10 → 00:03:58</span><span class="sep">·</span><span class="dur">48 s</span></div>
+            </div>
+            <div class="hook"><b>8.8</b><span>HOOK</span></div>
+          </div>
+
+          <div class="cand on">
+            <div class="check"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="m4 12 5 5L20 6"/></svg></div>
+            <div class="thumb" style="background-image:url('assets/mic.jpg'); background-position:55% 45%;"></div>
+            <div class="cand-main">
+              <div class="cand-title">Grabar con una sola luz</div>
+              <div class="cand-meta"><span>00:27:45 → 00:28:30</span><span class="sep">·</span><span class="dur">45 s</span></div>
+            </div>
+            <div class="hook"><b>8.4</b><span>HOOK</span></div>
+          </div>
+
+          <div class="cand">
+            <div class="check"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="m4 12 5 5L20 6"/></svg></div>
+            <div class="thumb" style="background-image:url('assets/woman.jpg'); background-position:18% 70%;"></div>
+            <div class="cand-main">
+              <div class="cand-title">El error de editar pensando en YouTube</div>
+              <div class="cand-meta"><span>00:35:02 → 00:35:47</span><span class="sep">·</span><span class="dur">45 s</span></div>
+            </div>
+            <div class="hook"><b>8.2</b><span>HOOK</span></div>
+          </div>
+
+          <div class="cand on">
+            <div class="check"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="m4 12 5 5L20 6"/></svg></div>
+            <div class="thumb" style="background-image:url('assets/woman.jpg'); background-position:74% 20%;"></div>
+            <div class="cand-main">
+              <div class="cand-title">La regla de los tres segundos</div>
+              <div class="cand-meta"><span>00:08:21 → 00:09:04</span><span class="sep">·</span><span class="dur">43 s</span></div>
+            </div>
+            <div class="hook"><b>7.9</b><span>HOOK</span></div>
+          </div>
+
+          <div class="cand on">
+            <div class="check"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="m4 12 5 5L20 6"/></svg></div>
+            <div class="thumb" style="background-image:url('assets/woman.jpg'); background-position:42% 80%;"></div>
+            <div class="cand-main">
+              <div class="cand-title">Cómo elegir la música</div>
+              <div class="cand-meta"><span>00:21:12 → 00:21:55</span><span class="sep">·</span><span class="dur">43 s</span></div>
+            </div>
+            <div class="hook"><b>7.7</b><span>HOOK</span></div>
+          </div>
+
+          <div class="cand">
+            <div class="check"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="m4 12 5 5L20 6"/></svg></div>
+            <div class="thumb" style="background-image:url('assets/mic.jpg'); background-position:72% 55%;"></div>
+            <div class="cand-main">
+              <div class="cand-title">Un micrófono no hace un podcast</div>
+              <div class="cand-meta"><span>00:18:36 → 00:19:20</span><span class="sep">·</span><span class="dur">44 s</span></div>
+            </div>
+            <div class="hook"><b>7.4</b><span>HOOK</span></div>
+          </div>
+
+          <div class="cand">
+            <div class="check"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="m4 12 5 5L20 6"/></svg></div>
+            <div class="thumb" style="background-image:url('assets/woman.jpg'); background-position:88% 44%;"></div>
+            <div class="cand-main">
+              <div class="cand-title">Cerrar sin un llamado a la acción</div>
+              <div class="cand-meta"><span>00:39:10 → 00:39:52</span><span class="sep">·</span><span class="dur">42 s</span></div>
+            </div>
+            <div class="hook"><b>7.1</b><span>HOOK</span></div>
+          </div>
+        </div>
+
+        <div class="panel-foot">
+          <button class="btn text">Deseleccionar todo</button>
+          <button class="btn text accent">Seleccionar los 8</button>
+        </div>
+      </div>
+
+      <div class="stage">
+        <div class="stage-head">
+          <div>
+            <div class="st">Encuadre</div>
+            <div class="sm">9:16 · 1080 × 1920 · 30 fps</div>
+          </div>
+          <div class="right">
+            <button class="btn ghost tiny">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3h7v7M21 3l-9 9"/><path d="M21 14v5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5"/></svg>
+              Abrir video
+            </button>
+          </div>
+        </div>
+
+        <div class="stage-body">
+          <div class="clip-info">
+            <div class="eyebrow">Clip 01 / 08 · seleccionado</div>
+            <div class="clip-title">El día que casi cerramos el estudio</div>
+            <div class="clip-meta"><span>00:14:32 → 00:15:18</span><span class="box">46 s</span></div>
+            <p class="quote">“...y ahí entendí que el problema no era el contenido, era cómo lo estábamos contando.”</p>
+            <div class="tags"><span class="tag hot">Hook 9.1</span><span class="tag">Historia</span><span class="tag">Estudio</span></div>
+            <div class="clip-actions">
+              <button class="btn ghost tiny">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m9 6 9 6-9 6z"/></svg>
+                Ver en el reproductor
+              </button>
+            </div>
+          </div>
+
+          <div class="preview-col">
+            <div class="frame">
+              <div class="tagtop">9:16 · ENCUADRE</div>
+              <div class="guides"><i></i><i></i><i></i><i></i></div>
+              <div class="subtitle">…y ahí entendí que el problema no era el <em>contenido</em>.</div>
+            </div>
+            <div class="preview-cap">Centrado · sin seguimiento de cara</div>
+          </div>
+        </div>
+
+        <div class="map">
+          <div class="map-head">
+            <div class="l">Mapa del episodio</div>
+            <div class="r"><b>42:18</b> · 8 momentos · <b>6 seleccionados</b></div>
+          </div>
+          <div class="strip">
+            <div class="f" style="background-position:2% 40%"></div>
+            <div class="f" style="background-position:8% 30%"></div>
+            <div class="f" style="background-position:14% 60%"></div>
+            <div class="f" style="background-position:20% 40%"></div>
+            <div class="f" style="background-position:26% 70%"></div>
+            <div class="f" style="background-position:32% 30%"></div>
+            <div class="f" style="background-position:38% 50%"></div>
+            <div class="f" style="background-position:44% 20%"></div>
+            <div class="f" style="background-position:50% 60%"></div>
+            <div class="f" style="background-position:56% 40%"></div>
+            <div class="f" style="background-position:62% 30%"></div>
+            <div class="f" style="background-position:68% 55%"></div>
+            <div class="f" style="background-position:74% 25%"></div>
+            <div class="f" style="background-position:80% 65%"></div>
+            <div class="f" style="background-position:86% 40%"></div>
+            <div class="f" style="background-position:92% 30%"></div>
+            <div class="f" style="background-position:96% 60%"></div>
+            <div class="f" style="background-position:99% 40%"></div>
+
+            <div class="band sel" style="left:7.3%; width:3.1%;"></div>
+            <div class="band sel" style="left:20.0%; width:2.8%;"></div>
+            <div class="band sel active" style="left:34.0%; width:3.1%;"><span class="num">01</span></div>
+            <div class="band sel" style="left:49.6%; width:3.0%;"></div>
+            <div class="band" style="left:62.0%; width:2.8%;"></div>
+            <div class="band sel" style="left:66.1%; width:3.0%;"></div>
+            <div class="band" style="left:84.0%; width:2.9%;"></div>
+            <div class="band sel" style="left:93.2%; width:2.7%;"></div>
+            <div class="playhead" style="left:35.2%;"></div>
+          </div>
+          <div class="ruler"><span>00:00</span><span>10:00</span><span>20:00</span><span>30:00</span><span>40:00</span><span>42:18</span></div>
+        </div>
+      </div>
+
+      <div class="inspector">
+        <div class="insp-head">
+          <div>
+            <div class="it">Salida</div>
+            <div class="is">Ajustes del lote</div>
+          </div>
+          <div style="margin-left:auto; padding-top:2px;">
+            <span class="status-dot" style="font-size:7px;"><i></i>6 clips</span>
+          </div>
+        </div>
+
+        <div class="insp-scroll">
+          <div class="sec-label">Clip</div>
+          <div class="frow"><span class="fl">Formato</span><span class="fv">9:16 · 1080 × 1920</span></div>
+          <div class="frow"><span class="fl">Duración</span><span class="fv muted">Auto · 20–60 s</span></div>
+          <div class="frow" style="align-items:flex-start; flex-direction:column; gap:5px; padding:4px 0 2px;">
+            <span class="fl" style="font-size:10.5px;">Encuadre</span>
+            <div class="seg" style="width:100%;">
+              <div class="on">Centrado</div>
+              <div>Cara <small>PRONTO</small></div>
+            </div>
+          </div>
+
+          <div class="divider"></div>
+          <div class="sec-label">Subtítulos</div>
+          <div class="frow"><span class="fl">Quemar subtítulos</span><div class="switch"></div></div>
+          <div class="frow" style="align-items:flex-start; flex-direction:column; gap:5px; padding:3px 0 1px;">
+            <span class="fl" style="font-size:10.5px;">Estilo</span>
+            <div class="chips" style="width:100%;">
+              <div class="chip on">Karaoke</div>
+              <div class="chip">Clásico</div>
+              <div class="chip">Minimal</div>
+            </div>
+          </div>
+          <div class="frow"><span class="fl">Idioma</span><span class="fv muted">Español (auto)</span></div>
+          <div class="frow" style="padding:3px 0;">
+            <span class="fl">Tamaño</span>
+            <div class="slider"><div class="track"><div class="knob"></div></div><span class="v">62</span></div>
+          </div>
+
+          <div class="divider"></div>
+          <div class="sec-label">Exportar</div>
+          <div class="path">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
+            <span>~/Movies/FreeReels/EP-042</span>
+          </div>
+          <div class="frow" style="margin-top:7px;"><span class="fl">Abrir al terminar</span><div class="switch off"></div></div>
+        </div>
+
+        <div class="insp-foot">
+          <div class="estimate"><span>6 clips · <b>4:27</b></span><span>≈ 4 min</span></div>
+          <button class="btn primary big">Generar 6 clips</button>
+          <button class="btn text" style="width:100%; margin-top:5px; font-size:9.5px; color:var(--text-3);">Guardar preselección</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="statusbar">
+      <div class="items">
+        <span class="si"><i></i>AssemblyAI</span>
+        <span class="si"><i></i>ffmpeg 7.1</span>
+        <span class="si"><i class="warn"></i>heurística local</span>
+      </div>
+      <div class="right"><span>EP. 042 · 42:18 · 1920×1080</span><b>6 de 8 · 4:27</b></div>
+    </div>
+  </div>
+</div>
+
+<!-- ============================================================ -->
+<!-- 03 · CLIPS LISTOS                                             -->
+<!-- ============================================================ -->
+<div class="wrap" data-caption="03">
+  <div class="caption"><span class="n">03</span><span class="t">Clips listos</span><span class="d">El lote terminado. Nada más que hacer.</span></div>
+  <div class="board" id="board-done">
+    <div class="titlebar">
+      <div class="traffic"><i></i><i></i><i></i></div>
+      <div class="title">EP. 042 — Cómo contar historias que se quedan</div>
+      <div class="tr">LOCAL</div>
+    </div>
+
+    <div class="appbar">
+      <div class="brand">
+        <div class="mark">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="7" y="2.5" width="10" height="19" rx="2.5"/><path d="M7 8h10M7 16h10"/></svg>
+        </div>
+        <div class="wordmark">FreeReels</div>
+        <div class="ver">0.1</div>
+      </div>
+      <div class="project"><span class="crumb">EP. 042</span><span class="ptitle">Cómo contar historias que se quedan</span></div>
+      <div class="appbar-actions">
+        <div class="status-dot"><i></i>listo</div>
+      </div>
+    </div>
+
+    <div class="body">
+      <div class="rail">
+        <div class="rail-item" title="Fuente">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="M7 4v16M17 4v16M2 9h5M2 15h5M17 9h5M17 15h5"/></svg>
+          <span class="rl">Fuente</span>
+        </div>
+        <div class="rail-item" title="Candidatos">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="m3 6 2 2 4-4"/><path d="M13 6h8"/><path d="m3 14 2 2 4-4"/><path d="M13 14h8"/><path d="M3 20h18"/></svg>
+          <span class="rl">Candidatos</span>
+        </div>
+        <div class="rail-item on" title="Clips">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
+          <span class="rl">Clips</span>
+        </div>
+        <div class="rail-spacer"></div>
+        <div class="rail-item" title="Ajustes">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h7M15 6h5M4 12h3M11 12h9M4 18h9M17 18h3"/><circle cx="13" cy="6" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="15" cy="18" r="2"/></svg>
+        </div>
+        <div class="rail-item" title="Ayuda">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M9.5 9a2.5 2.5 0 1 1 4 2c-.9.7-1.5 1.2-1.5 2.2"/><path d="M12 17h.01"/></svg>
+        </div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-head">
+          <div>
+            <div class="ht">Lote</div>
+            <div class="hs">Estos momentos se convirtieron en clips</div>
+          </div>
+          <div class="count"><b>6</b> listos</div>
+        </div>
+
+        <div class="cliprow on">
+          <div class="done"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="m4 12 5 5L20 6"/></svg></div>
+          <div><div class="ct">El día que casi cerramos el estudio</div><div class="cm">00:14:32 · 46 s</div></div>
+          <div class="sz">24.1 MB<b>listo</b></div>
+        </div>
+        <div class="cliprow">
+          <div class="done"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="m4 12 5 5L20 6"/></svg></div>
+          <div><div class="ct">Por qué el primer minuto decide todo</div><div class="cm">00:03:10 · 48 s</div></div>
+          <div class="sz">25.3 MB<b>listo</b></div>
+        </div>
+        <div class="cliprow">
+          <div class="done"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="m4 12 5 5L20 6"/></svg></div>
+          <div><div class="ct">Grabar con una sola luz</div><div class="cm">00:27:45 · 45 s</div></div>
+          <div class="sz">23.8 MB<b>listo</b></div>
+        </div>
+        <div class="cliprow">
+          <div class="done"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="m4 12 5 5L20 6"/></svg></div>
+          <div><div class="ct">La regla de los tres segundos</div><div class="cm">00:08:21 · 43 s</div></div>
+          <div class="sz">22.9 MB<b>listo</b></div>
+        </div>
+        <div class="cliprow">
+          <div class="done"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="m4 12 5 5L20 6"/></svg></div>
+          <div><div class="ct">Cómo elegir la música</div><div class="cm">00:21:12 · 43 s</div></div>
+          <div class="sz">22.4 MB<b>listo</b></div>
+        </div>
+        <div class="cliprow">
+          <div class="done"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="m4 12 5 5L20 6"/></svg></div>
+          <div><div class="ct">Cerrar sin un llamado a la acción</div><div class="cm">00:39:10 · 42 s</div></div>
+          <div class="sz">21.8 MB<b>listo</b></div>
+        </div>
+
+        <div class="batchbar">
+          <div><b>6</b><span>clips</span></div>
+          <div><b>4:27</b><span>en total</span></div>
+          <div><b>1.2 GB</b><span>en disco</span></div>
+        </div>
+
+        <div class="panel-foot">
+          <button class="btn text">Volver a candidatos</button>
+          <button class="btn text accent">Abrir carpeta</button>
+        </div>
+      </div>
+
+      <div class="stage">
+        <div class="stage-head">
+          <div>
+            <div class="st">Clips listos</div>
+            <div class="sm">Renderizado en 3 min 42 s · 6 archivos</div>
+          </div>
+          <div class="right">
+            <span class="okpill"><i></i>6 de 6</span>
+            <button class="btn ghost tiny">Abrir carpeta</button>
+          </div>
+        </div>
+
+        <div class="grid-wrap">
+          <div class="clip-grid">
+            <div class="clip-card">
+              <div class="cc-thumb" style="background-image:url('assets/woman.jpg'); background-position:64% 28%;"><div class="du">0:46</div><div class="play"><svg viewBox="0 0 24 24" fill="currentColor"><path d="m9 6 9 6-9 6z"/></svg></div></div>
+              <div class="cc-t">El día que casi cerramos el estudio</div>
+              <div class="cc-m"><span>1080×1920</span><b>listo</b></div>
+            </div>
+            <div class="clip-card">
+              <div class="cc-thumb" style="background-image:url('assets/woman.jpg'); background-position:30% 58%;"><div class="du">0:48</div><div class="play"><svg viewBox="0 0 24 24" fill="currentColor"><path d="m9 6 9 6-9 6z"/></svg></div></div>
+              <div class="cc-t">Por qué el primer minuto decide todo</div>
+              <div class="cc-m"><span>1080×1920</span><b>listo</b></div>
+            </div>
+            <div class="clip-card">
+              <div class="cc-thumb" style="background-image:url('assets/mic.jpg'); background-position:55% 45%;"><div class="du">0:45</div><div class="play"><svg viewBox="0 0 24 24" fill="currentColor"><path d="m9 6 9 6-9 6z"/></svg></div></div>
+              <div class="cc-t">Grabar con una sola luz</div>
+              <div class="cc-m"><span>1080×1920</span><b>listo</b></div>
+            </div>
+            <div class="clip-card">
+              <div class="cc-thumb" style="background-image:url('assets/woman.jpg'); background-position:74% 20%;"><div class="du">0:43</div><div class="play"><svg viewBox="0 0 24 24" fill="currentColor"><path d="m9 6 9 6-9 6z"/></svg></div></div>
+              <div class="cc-t">La regla de los tres segundos</div>
+              <div class="cc-m"><span>1080×1920</span><b>listo</b></div>
+            </div>
+            <div class="clip-card">
+              <div class="cc-thumb" style="background-image:url('assets/woman.jpg'); background-position:42% 80%;"><div class="du">0:43</div><div class="play"><svg viewBox="0 0 24 24" fill="currentColor"><path d="m9 6 9 6-9 6z"/></svg></div></div>
+              <div class="cc-t">Cómo elegir la música</div>
+              <div class="cc-m"><span>1080×1920</span><b>listo</b></div>
+            </div>
+            <div class="clip-card">
+              <div class="cc-thumb" style="background-image:url('assets/woman.jpg'); background-position:88% 44%;"><div class="du">0:42</div><div class="play"><svg viewBox="0 0 24 24" fill="currentColor"><path d="m9 6 9 6-9 6z"/></svg></div></div>
+              <div class="cc-t">Cerrar sin un llamado a la acción</div>
+              <div class="cc-m"><span>1080×1920</span><b>listo</b></div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="inspector">
+        <div class="insp-head">
+          <div>
+            <div class="it">Resumen</div>
+            <div class="is">Lote EP. 042</div>
+          </div>
+        </div>
+
+        <div class="summary">
+          <div class="stat"><span class="n">06</span><span class="l">clips</span><span class="u">1080×1920</span></div>
+          <div class="stat"><span class="n">04:27</span><span class="l">en total</span><span class="u">≈ 1.2 GB</span></div>
+          <div class="successrow"><i></i>6 archivos escritos sin errores</div>
+
+          <div class="sec-label" style="margin-top:18px;">Detalle</div>
+          <div class="frow"><span class="fl">Formato</span><span class="fv">9:16 · H.264</span></div>
+          <div class="frow"><span class="fl">Subtítulos</span><span class="fv">Karaoke · ASS</span></div>
+          <div class="frow"><span class="fl">Audio</span><span class="fv">AAC · 48 kHz</span></div>
+          <div class="frow"><span class="fl">Encuadre</span><span class="fv muted">Centrado</span></div>
+          <div class="frow"><span class="fl">Duración</span><span class="fv muted">3 min 42 s</span></div>
+
+          <div class="divider"></div>
+          <div class="sec-label">Carpeta</div>
+          <div class="path">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
+            <span>~/Movies/FreeReels/EP-042</span>
+          </div>
+        </div>
+
+        <div class="insp-foot">
+          <button class="btn primary big">Abrir carpeta</button>
+          <button class="btn ghost" style="width:100%; margin-top:7px; height:32px; font-size:10px;">Volver a candidatos</button>
+          <div class="estimate" style="margin-top:9px; margin-bottom:0;"><span>job.json + 6 mp4</span><span>v0.1.0</span></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="statusbar">
+      <div class="items">
+        <span class="si"><i></i>AssemblyAI</span>
+        <span class="si"><i></i>ffmpeg 7.1</span>
+        <span class="si"><i></i>6 clips escritos</span>
+      </div>
+      <div class="right"><span>EP. 042 · 42:18</span><b>6 clips · 4:27 · 1.2 GB</b></div>
+    </div>
+  </div>
+</div>
+
+<script>
+  const params = new URLSearchParams(location.search);
+  const solo = params.get("board");
+  if (solo) {
+    document.body.classList.add("solo");
+    document.querySelectorAll(".wrap").forEach(w => w.style.display = "none");
+    const board = document.getElementById("board-" + solo);
+    if (board) {
+      board.classList.add("on");
+      board.parentElement.style.display = "block";
+      board.parentElement.style.width = "1360px";
+    }
+  }
+</script>
+</body>
+</html>

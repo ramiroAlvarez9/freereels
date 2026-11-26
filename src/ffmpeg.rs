@@ -70,7 +70,8 @@ impl Resolved {
 ///
 /// 1. `FREEREELS_FFMPEG` (prueba y override explícito del usuario).
 /// 2. El binario descargado por la app en `tools_dir()`.
-/// 3. Uno que esté en el PATH.
+/// 3. Builds completas conocidas del sistema (ej. `ffmpeg-full` en macOS) y
+///    el `PATH`.
 ///
 /// No descarga nada: la descarga es una acción de red que la UI decide y
 /// muestra, no un efecto colateral de resolver una ruta.
@@ -92,6 +93,16 @@ pub fn resolve() -> Option<Resolved> {
             origin: Origin::Managed(managed.clone()),
             program: managed,
         });
+    }
+
+    for dir in paths::Platform::host().system_tool_dirs() {
+        let candidate = dir.join(&name);
+        if candidate.is_file() {
+            return Some(Resolved {
+                origin: Origin::SystemPath(candidate.clone()),
+                program: candidate,
+            });
+        }
     }
 
     find_in_path(&name, env_path())

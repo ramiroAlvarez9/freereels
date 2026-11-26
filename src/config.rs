@@ -305,6 +305,10 @@ pub fn set_chatgpt_session(value: &str) -> Result<(), keyring::Error> {
     secret_store().set(SecretId::ChatGptSession, value)
 }
 
+pub fn delete_chatgpt_session() -> Result<(), keyring::Error> {
+    secret_store().delete(SecretId::ChatGptSession)
+}
+
 /// ID estable de este host (`urn:uuid:...`), requerido por el flujo OSS.
 pub fn get_chatgpt_host() -> Result<Option<String>, keyring::Error> {
     secret_store().get(SecretId::ChatGptHost)

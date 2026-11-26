@@ -68,6 +68,28 @@ impl Platform {
             _ => stem.to_string(),
         }
     }
+
+    /// Directorios adicionales de herramientas del sistema que no suelen estar
+    /// en `PATH`.
+    ///
+    /// En macOS, la fórmula estándar `ffmpeg` de Homebrew no incluye `libass`
+    /// y la que sí lo trae (`ffmpeg-full`) se instala como *keg-only* fuera de
+    /// `/opt/homebrew/bin`. Ponerla primero permite que `ffmpeg::resolve` elija
+    /// la build completa aunque ambas estén instaladas.
+    pub fn system_tool_dirs(self) -> Vec<PathBuf> {
+        match self {
+            Platform::MacOs => ["/opt/homebrew", "/usr/local"]
+                .into_iter()
+                .map(|prefix| {
+                    PathBuf::from(prefix)
+                        .join("opt")
+                        .join("ffmpeg-full")
+                        .join("bin")
+                })
+                .collect(),
+            Platform::Windows | Platform::Linux => Vec::new(),
+        }
+    }
 }
 
 fn home() -> PathBuf {
@@ -209,6 +231,15 @@ mod tests {
             assert!(!root.as_os_str().is_empty(), "{platform:?}");
             assert!(root.join(APP_DIR).ends_with(APP_DIR));
         }
+    }
+
+    #[test]
+    fn macos_includes_homebrew_ffmpeg_full_dirs() {
+        let dirs = Platform::MacOs.system_tool_dirs();
+        assert_eq!(dirs.len(), 2);
+        assert!(dirs.iter().all(|dir| dir.ends_with("bin")));
+        assert!(Platform::Windows.system_tool_dirs().is_empty());
+        assert!(Platform::Linux.system_tool_dirs().is_empty());
     }
 
     #[test]
