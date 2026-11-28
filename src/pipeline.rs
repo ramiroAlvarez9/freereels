@@ -20,6 +20,8 @@ use crate::subtitle::CaptionStyle;
 use crate::transcribe::Transcriber;
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -151,6 +153,73 @@ impl Selection {
     }
 }
 
+/// Entrada de caché persistida por huella del archivo de video (`<sha256>.json`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct VideoCacheEntry {
+    pub fingerprint: String,
+    pub transcript: Vec<Word>,
+}
+
+/// Calcula una huella SHA-256 rápida (< 1 ms) del contenido de un archivo de
+/// video a partir de su tamaño exacto y tres muestras de 64 KB (inicio, mitad
+/// y final, cubriendo átomos `ftyp`/`moov` y bloques de `mdat`).
+///
+/// Es invariante al nombre y ubicación del archivo, y no necesita leer varios
+/// gigabytes de disco.
+pub fn video_fingerprint(path: &Path) -> anyhow::Result<String> {
+    const CHUNK: u64 = 64 * 1024;
+    let mut file = std::fs::File::open(path)
+        .with_context(|| format!("no se pudo abrir {} para calcular huella", path.display()))?;
+    let len = file
+        .metadata()
+        .with_context(|| format!("no se pudo leer tamaño de {}", path.display()))?
+        .len();
+
+    let mut hasher = Sha256::new();
+    hasher.update(len.to_le_bytes());
+
+    let offsets = [0, len / 2, len.saturating_sub(CHUNK)];
+    let mut buf = vec![0u8; CHUNK as usize];
+    for offset in offsets {
+        file.seek(SeekFrom::Start(offset))?;
+        let to_read = (len.saturating_sub(offset)).min(CHUNK) as usize;
+        let mut read_total = 0;
+        while read_total < to_read {
+            let n = file.read(&mut buf[read_total..to_read])?;
+            if n == 0 {
+                break;
+            }
+            read_total += n;
+        }
+        hasher.update(offset.to_le_bytes());
+        hasher.update(&buf[..read_total]);
+    }
+
+    let digest = hasher.finalize();
+    Ok(digest.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+fn load_cached_transcript(cache_dir: &Path, fingerprint: &str) -> Option<Vec<Word>> {
+    let path = cache_dir.join(format!("{fingerprint}.json"));
+    let raw = std::fs::read_to_string(path).ok()?;
+    let entry: VideoCacheEntry = serde_json::from_str(&raw).ok()?;
+    (!entry.transcript.is_empty()).then_some(entry.transcript)
+}
+
+fn save_cached_transcript(cache_dir: &Path, fingerprint: &str, words: &[Word]) {
+    if words.is_empty() || paths::ensure_dir(cache_dir).is_err() {
+        return;
+    }
+    let entry = VideoCacheEntry {
+        fingerprint: fingerprint.to_string(),
+        transcript: words.to_vec(),
+    };
+    if let Ok(json) = serde_json::to_string(&entry) {
+        let path = cache_dir.join(format!("{fingerprint}.json"));
+        let _ = std::fs::write(path, json);
+    }
+}
+
 /// El pipeline configurado. No tiene estado interno: cada `prepare`/`render`
 /// es independiente.
 pub struct Pipeline {
@@ -159,6 +228,8 @@ pub struct Pipeline {
     pub selection: Selection,
     pub max_candidates: usize,
     pub style: CaptionStyle,
+    /// Directorio opcional donde cachear transcripciones por huella del video.
+    pub cache_dir: Option<PathBuf>,
 }
 
 impl Pipeline {
@@ -169,10 +240,11 @@ impl Pipeline {
             selection: Selection::Heuristic,
             max_candidates: select::DEFAULT_MAX_CANDIDATES,
             style: CaptionStyle::default(),
+            cache_dir: None,
         }
     }
 
-    /// Fase 1: transcribir y proponer candidatos. No renderiza nada.
+    /// Fase 1: transcribir (o recuperar del caché) y proponer candidatos. No renderiza nada.
     pub async fn prepare(
         &mut self,
         source: &Path,
@@ -185,11 +257,30 @@ impl Pipeline {
         let source_duration_secs = self.probe_duration(source).await?;
 
         on_progress(Progress::Transcribing);
-        let words = self
-            .transcriber
-            .transcribe(source)
-            .await
-            .with_context(|| format!("no se pudo transcribir {}", source.display()))?;
+        let fingerprint = if self.cache_dir.is_some() {
+            video_fingerprint(source).ok()
+        } else {
+            None
+        };
+
+        let cached_words = match (&self.cache_dir, &fingerprint) {
+            (Some(dir), Some(fp)) => load_cached_transcript(dir, fp),
+            _ => None,
+        };
+
+        let words = if let Some(words) = cached_words {
+            words
+        } else {
+            let transcribed = self
+                .transcriber
+                .transcribe(source)
+                .await
+                .with_context(|| format!("no se pudo transcribir {}", source.display()))?;
+            if let (Some(dir), Some(fp)) = (&self.cache_dir, &fingerprint) {
+                save_cached_transcript(dir, fp, &transcribed);
+            }
+            transcribed
+        };
         if words.is_empty() {
             anyhow::bail!(
                 "la transcripción de {} no tiene palabras: ¿el video tiene audio hablado?",
@@ -203,6 +294,7 @@ impl Pipeline {
             .selection
             .candidates(&words, self.max_candidates)
             .await?;
+        let segments = select::snap_segments_to_words(segments, &words);
         let candidates =
             select::sanitize_segments(segments, source_duration_ms, self.max_candidates);
         if candidates.is_empty() {
@@ -288,8 +380,10 @@ pub async fn render_selected(
         anyhow::bail!("no elegiste ningún candidato para renderizar");
     }
     let source_duration_ms = (prepared.source_duration_secs * 1000.0).round() as u64;
-    // Un solo lugar acota los tiempos al video real, venga de donde venga.
-    let chosen = select::sanitize_segments(chosen.to_vec(), source_duration_ms, chosen.len());
+    // Un solo lugar alinea a palabras y acota los tiempos al video real, venga de donde venga.
+    let max_chosen = chosen.len();
+    let chosen = select::snap_segments_to_words(chosen.to_vec(), &prepared.transcript);
+    let chosen = select::sanitize_segments(chosen, source_duration_ms, max_chosen);
     if chosen.is_empty() {
         anyhow::bail!("los segmentos elegidos no son válidos para este video");
     }
@@ -494,5 +588,34 @@ mod tests {
             .await
             .unwrap_err();
         assert!(error.to_string().contains("no existe"));
+    }
+
+    #[test]
+    fn video_fingerprint_is_rename_invariant_and_detects_content_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("original.mp4");
+        let b = dir.path().join("renombrado.mp4");
+        let c = dir.path().join("distinto.mp4");
+
+        let mut payload = vec![0x42u8; 200_000];
+        std::fs::write(&a, &payload).unwrap();
+        std::fs::write(&b, &payload).unwrap();
+        payload[100_000] ^= 0xFF;
+        std::fs::write(&c, &payload).unwrap();
+
+        let fp_a = video_fingerprint(&a).unwrap();
+        let fp_b = video_fingerprint(&b).unwrap();
+        let fp_c = video_fingerprint(&c).unwrap();
+        assert_eq!(fp_a, fp_b, "el mismo contenido debe dar la misma huella");
+        assert_ne!(
+            fp_a, fp_c,
+            "un cambio en el medio del archivo cambia la huella"
+        );
+
+        // Y el caché recupera el transcript por huella.
+        let cache = dir.path().join("cache");
+        let words = vec![word("hola", 0, 500)];
+        save_cached_transcript(&cache, &fp_a, &words);
+        assert_eq!(load_cached_transcript(&cache, &fp_b), Some(words));
     }
 }

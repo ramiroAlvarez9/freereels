@@ -12,6 +12,7 @@
 pub mod app;
 pub mod chatgpt;
 pub mod config;
+pub mod face;
 pub mod ffmpeg;
 pub mod model;
 pub mod paths;

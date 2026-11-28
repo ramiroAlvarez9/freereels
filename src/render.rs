@@ -12,6 +12,7 @@
 //! Esa separación es la que permite que el 90% de los bugs de encuadre y de
 //! sincronización se detecten en microsegundos.
 
+use crate::face;
 use crate::ffmpeg;
 use crate::model::{Segment, Word};
 use crate::subtitle::{self, CaptionStyle};
@@ -253,9 +254,18 @@ pub fn build_filter_chain(
     scaled_crop: CropRect,
     ass_path: Option<&Path>,
 ) -> String {
+    build_tracked_filter_chain(&source_crop.filter(), scaled_crop, ass_path)
+}
+
+/// Como [`build_filter_chain`], pero acepta un filtro `crop=...` dinámico
+/// (generado por [`face::CropTrack::filter`]) para seguir la cara del hablante.
+pub fn build_tracked_filter_chain(
+    source_crop_filter: &str,
+    scaled_crop: CropRect,
+    ass_path: Option<&Path>,
+) -> String {
     let mut chain = format!(
-        "{},scale={OUT_W}:{OUT_H}:force_original_aspect_ratio=increase,{}",
-        source_crop.filter(),
+        "{source_crop_filter},scale={OUT_W}:{OUT_H}:force_original_aspect_ratio=increase,{}",
         scaled_crop.filter()
     );
     if let Some(path) = ass_path {
@@ -397,9 +407,10 @@ pub fn render_clip(ffmpeg: &Path, request: &RenderRequest<'_>) -> anyhow::Result
     std::fs::write(&ass_path, ass)
         .with_context(|| format!("no se pudo escribir {}", ass_path.display()))?;
 
-    let crop = centered_crop(info.width, info.height);
-    let (_, scaled_crop) = scale_then_crop(crop);
-    let filter = build_filter_chain(crop, scaled_crop, Some(&ass_path));
+    let track = face::track_segment(ffmpeg, request.source, timing, info.width, info.height)
+        .unwrap_or_else(|_| face::CropTrack::centered(info.width, info.height));
+    let (_, scaled_crop) = scale_then_crop(track.base);
+    let filter = build_tracked_filter_chain(&track.filter(), scaled_crop, Some(&ass_path));
 
     if let Some(parent) = request.out.parent()
         && !parent.as_os_str().is_empty()

@@ -63,11 +63,14 @@ static ARROW_RIGHT: LazyLock<svg::Handle> = LazyLock::new(|| {
     )
 });
 
-static LOADER: LazyLock<svg::Handle> = LazyLock::new(|| {
-    svg::Handle::from_memory(
-        br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-6.219-8.56"/></svg>"#
-            .as_slice(),
-    )
+static LOADER_STEPS: LazyLock<[svg::Handle; 36]> = LazyLock::new(|| {
+    std::array::from_fn(|i| {
+        let deg = i * 10;
+        let xml = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path transform="rotate({deg} 12 12)" d="M21 12a9 9 0 1 1-6.219-8.56"/></svg>"#
+        );
+        svg::Handle::from_memory(xml.into_bytes())
+    })
 });
 
 static SETTINGS: LazyLock<svg::Handle> = LazyLock::new(|| {
@@ -80,6 +83,27 @@ static SETTINGS: LazyLock<svg::Handle> = LazyLock::new(|| {
 static X_CLOSE: LazyLock<svg::Handle> = LazyLock::new(|| {
     svg::Handle::from_memory(
         br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2.0" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>"#
+            .as_slice(),
+    )
+});
+
+static PLAY: LazyLock<svg::Handle> = LazyLock::new(|| {
+    svg::Handle::from_memory(
+        br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="white" stroke="white" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polygon points="6 4 20 12 6 20 6 4"/></svg>"#
+            .as_slice(),
+    )
+});
+
+static STOP: LazyLock<svg::Handle> = LazyLock::new(|| {
+    svg::Handle::from_memory(
+        br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="white" stroke="white" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="6" width="12" height="12" rx="1.5"/></svg>"#
+            .as_slice(),
+    )
+});
+
+static COPY: LazyLock<svg::Handle> = LazyLock::new(|| {
+    svg::Handle::from_memory(
+        br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>"#
             .as_slice(),
     )
 });
@@ -123,8 +147,9 @@ pub fn arrow_right(size: f32, color: Color) -> Svg<'static, Theme> {
     render_icon(&ARROW_RIGHT, size, color)
 }
 
-pub fn loader(size: f32, color: Color) -> Svg<'static, Theme> {
-    render_icon(&LOADER, size, color)
+pub fn loader(size: f32, color: Color, deg: f32) -> Svg<'static, Theme> {
+    let idx = ((deg.rem_euclid(360.0) / 10.0).round() as usize) % 36;
+    render_icon(&LOADER_STEPS[idx], size, color)
 }
 
 pub fn settings(size: f32, color: Color) -> Svg<'static, Theme> {
@@ -133,4 +158,16 @@ pub fn settings(size: f32, color: Color) -> Svg<'static, Theme> {
 
 pub fn x_close(size: f32, color: Color) -> Svg<'static, Theme> {
     render_icon(&X_CLOSE, size, color)
+}
+
+pub fn play(size: f32, color: Color) -> Svg<'static, Theme> {
+    render_icon(&PLAY, size, color)
+}
+
+pub fn stop(size: f32, color: Color) -> Svg<'static, Theme> {
+    render_icon(&STOP, size, color)
+}
+
+pub fn copy(size: f32, color: Color) -> Svg<'static, Theme> {
+    render_icon(&COPY, size, color)
 }

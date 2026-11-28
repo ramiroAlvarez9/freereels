@@ -52,9 +52,11 @@ const SYSTEM_PROMPT: &str = "\
 You are a short-form video editor. You receive a slice of a transcript with ABSOLUTE millisecond \
 timestamps (each line starts with start–end). Return ONLY a JSON array (no prose, no markdown) of \
 self-contained, engaging segments that would make good vertical clips. Prefer segments of 15-45 \
-seconds, but respect sentence boundaries. Times must be inside this slice and non-overlapping. \
-Each item: {\"start_ms\": number, \"end_ms\": number, \"title\": \"3-9 words in the transcript language\", \
-\"reason\": \"one short sentence\"}.";
+seconds, but respect sentence boundaries: always use the exact start_ms from the beginning of a \
+complete sentence/line and the exact end_ms from the end of a complete sentence/line; never \
+interpolate timestamps mid-line or start mid-sentence. Times must be inside this slice and \
+non-overlapping. Each item: {\"start_ms\": number, \"end_ms\": number, \"title\": \"3-9 words in the \
+transcript language\", \"reason\": \"one short sentence\"}.";
 
 /// Sesión persistida en el keychain. Un registro por `client_id` emitido.
 ///
@@ -723,6 +725,7 @@ pub async fn suggest_candidates(
     }
 
     let end_ms = select::transcript_end_ms(words);
+    let candidates = select::snap_segments_to_words(candidates, words);
     let candidates = select::sanitize_segments(candidates, end_ms, max);
     if candidates.is_empty() {
         return Err(last_error

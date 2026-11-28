@@ -25,11 +25,33 @@ pub const DEFAULT_MAX_CANDIDATES: usize = 20;
 /// decisión editorial. No es un mínimo de producto.
 pub const MIN_SANE_SEGMENT_MS: u64 = 1_000;
 
+/// Aire antes de la primera palabra (acotado a la mitad del silencio con la
+/// palabra anterior) para no morder la primera consonante ni encimar el
+/// fade-in de 40 ms sobre la voz.
+pub const PRE_ROLL_MS: u64 = 120;
+
+/// Aire después de la última palabra (acotado a la mitad del silencio con la
+/// palabra siguiente) para que el fade-out de 40 ms no corte la última sílaba.
+pub const POST_ROLL_MS: u64 = 180;
+
+/// Pausa de silencio que actúa como frontera fuerte de oración aunque el ASR
+/// no haya insertado un punto.
+const SENTENCE_PAUSE_MS: u64 = 500;
+
+/// Pausa breve (respiración) donde es limpio cortar una cláusula.
+const CLAUSE_PAUSE_MS: u64 = 180;
+
+/// Duración mínima acumulada antes de partir una frase en una coma/punto y coma
+/// para darle al LLM timestamps de cláusula sin atomizar enumeraciones cortas.
+const CLAUSE_SPLIT_MIN_MS: u64 = 3_000;
+
 const SYSTEM_PROMPT: &str = "\
 You are a short-form video editor. Given a transcript with millisecond timestamps, \
 choose the 2-5 most engaging, self-contained segments (typically 15-45 seconds, but \
 trust your editorial judgment: a longer segment is fine if it needs the room) that would make \
-viral vertical clips. Return ONLY a JSON array of objects, no prose, no markdown: \
+viral vertical clips. Always start at the exact start_ms of a complete sentence/line and end \
+at the exact end_ms of a complete sentence/line; never interpolate timestamps mid-line or \
+start mid-thought. Return ONLY a JSON array of objects, no prose, no markdown: \
 [{\"start_ms\": number, \"end_ms\": number, \"title\": \"3-9 words, in the transcript's language\", \
 \"reason\": \"one short sentence\"}]. Times must be within the transcript bounds and non-overlapping.";
 
@@ -41,11 +63,28 @@ struct Phrase {
     text: String,
 }
 
-fn is_sentence_end(text: &str) -> bool {
-    matches!(text.chars().last(), Some('.' | '!' | '?' | '…'))
+fn trim_closing_delimiters(text: &str) -> &str {
+    text.trim()
+        .trim_end_matches(['"', '\'', '”', '’', ')', ']', '»'])
 }
 
-/// Group words into phrases ending at sentence punctuation.
+fn is_sentence_end(text: &str) -> bool {
+    matches!(
+        trim_closing_delimiters(text).chars().last(),
+        Some('.' | '!' | '?' | '…')
+    )
+}
+
+fn is_clause_end(text: &str) -> bool {
+    is_sentence_end(text)
+        || matches!(
+            trim_closing_delimiters(text).chars().last(),
+            Some(',' | ';' | ':' | '—' | '–')
+        )
+}
+
+/// Group words into phrases ending at sentence punctuation, long pauses, or
+/// multi-second clauses so the LLM sees real timestamps at every natural cut.
 fn group_phrases(words: &[Word]) -> Vec<Phrase> {
     let mut phrases = Vec::new();
     let mut cur: Option<Phrase> = None;
@@ -54,6 +93,12 @@ fn group_phrases(words: &[Word]) -> Vec<Phrase> {
         let text = w.text.trim();
         if text.is_empty() {
             continue;
+        }
+        if let Some(p) = &cur
+            && w.start_ms.saturating_sub(p.end_ms) >= SENTENCE_PAUSE_MS
+            && let Some(finished) = cur.take()
+        {
+            phrases.push(finished);
         }
         match &mut cur {
             None => {
@@ -69,9 +114,12 @@ fn group_phrases(words: &[Word]) -> Vec<Phrase> {
                 p.text.push_str(text);
             }
         }
-        if is_sentence_end(text)
-            && let Some(p) = cur.take()
-        {
+        let split_here = is_sentence_end(text)
+            || (is_clause_end(text)
+                && cur
+                    .as_ref()
+                    .is_some_and(|p| p.end_ms.saturating_sub(p.start_ms) >= CLAUSE_SPLIT_MIN_MS));
+        if split_here && let Some(p) = cur.take() {
             phrases.push(p);
         }
     }
@@ -276,6 +324,7 @@ pub async fn select_with_llm(
     };
 
     let segments = parse_segments(&raw)?;
+    let segments = snap_segments_to_words(segments, words);
     Ok(sanitize_segments(
         segments,
         transcript_end_ms(words),
@@ -287,6 +336,190 @@ pub async fn select_with_llm(
 /// puede empezar después de la última palabra.
 pub fn transcript_end_ms(words: &[Word]) -> u64 {
     words.iter().map(|w| w.end_ms).max().unwrap_or(0)
+}
+
+/// Alinea los bordes de cada segmento con palabras y fronteras naturales
+/// (oraciones/pausas o cláusulas) del transcript, y agrega aire (pre/post-roll)
+/// acotado a la mitad del silencio con las palabras vecinas.
+///
+/// Resuelve tres problemas reales:
+/// 1. Si el LLM interpola un timestamp a mitad de una palabra o frase, el corte
+///    salta al inicio/fin real de la oración o cláusula más cercana.
+/// 2. Si el borde cae sobre una cola huérfana de 1–3 palabras de la frase
+///    anterior (`"...desastre. La clave es..."`), avanza al inicio limpio de la
+///    oración siguiente.
+/// 3. Deja hasta [`PRE_ROLL_MS`] antes de la primera palabra y [`POST_ROLL_MS`]
+///    después de la última (sin pisar jamás la palabra vecina) para que ni el
+///    ataque acústico ni el fade de 40 ms muerdan la voz.
+pub fn snap_segments_to_words(segments: Vec<Segment>, words: &[Word]) -> Vec<Segment> {
+    if words.is_empty() {
+        return segments;
+    }
+    segments
+        .into_iter()
+        .map(|segment| snap_segment(segment, words))
+        .collect()
+}
+
+fn snap_segment(mut segment: Segment, words: &[Word]) -> Segment {
+    if segment.end_ms <= segment.start_ms {
+        return segment;
+    }
+    let Some(mut first_idx) = words
+        .iter()
+        .position(|w| crate::subtitle::word_in_segment(w, segment.start_ms, segment.end_ms))
+    else {
+        return segment;
+    };
+    let mut last_idx = words
+        .iter()
+        .rposition(|w| crate::subtitle::word_in_segment(w, segment.start_ms, segment.end_ms))
+        .unwrap_or(first_idx);
+
+    // Solo ajustamos un borde si hay palabras reales cerca de ese borde (evita
+    // colapsar segmentos en tests con transcripts sintéticos de 1 sola palabra).
+    let snap_start = words[first_idx].start_ms.abs_diff(segment.start_ms) <= 4_000;
+    let snap_end = words[last_idx].end_ms.abs_diff(segment.end_ms) <= 4_000;
+
+    if snap_start {
+        first_idx = snap_start_index(words, first_idx, last_idx);
+    }
+    if snap_end {
+        last_idx = snap_end_index(words, first_idx, last_idx);
+    }
+
+    let new_start = if snap_start {
+        let word_start = words[first_idx].start_ms;
+        let pre_roll = if first_idx > 0 {
+            let prev_end = words[first_idx - 1].end_ms;
+            (word_start.saturating_sub(prev_end) / 2).min(PRE_ROLL_MS)
+        } else {
+            word_start.min(PRE_ROLL_MS)
+        };
+        word_start.saturating_sub(pre_roll)
+    } else {
+        segment.start_ms
+    };
+
+    let new_end = if snap_end {
+        let word_end = words[last_idx].end_ms;
+        let post_roll = if last_idx + 1 < words.len() {
+            let next_start = words[last_idx + 1].start_ms;
+            (next_start.saturating_sub(word_end) / 2).min(POST_ROLL_MS)
+        } else {
+            0
+        };
+        word_end.saturating_add(post_roll)
+    } else {
+        segment.end_ms
+    };
+
+    if new_end.saturating_sub(new_start) >= MIN_SANE_SEGMENT_MS {
+        segment.start_ms = new_start;
+        segment.end_ms = new_end;
+    }
+    segment
+}
+
+fn is_sentence_start(words: &[Word], i: usize) -> bool {
+    if i == 0 {
+        return true;
+    }
+    let prev = &words[i - 1];
+    let cur = &words[i];
+    is_sentence_end(&prev.text) || cur.start_ms.saturating_sub(prev.end_ms) >= SENTENCE_PAUSE_MS
+}
+
+fn is_clause_start(words: &[Word], i: usize) -> bool {
+    if is_sentence_start(words, i) {
+        return true;
+    }
+    let prev = &words[i - 1];
+    let cur = &words[i];
+    is_clause_end(&prev.text) || cur.start_ms.saturating_sub(prev.end_ms) >= CLAUSE_PAUSE_MS
+}
+
+fn is_sentence_end_at(words: &[Word], i: usize) -> bool {
+    if i + 1 >= words.len() {
+        return true;
+    }
+    let cur = &words[i];
+    let next = &words[i + 1];
+    is_sentence_end(&cur.text) || next.start_ms.saturating_sub(cur.end_ms) >= SENTENCE_PAUSE_MS
+}
+
+fn is_clause_end_at(words: &[Word], i: usize) -> bool {
+    if is_sentence_end_at(words, i) {
+        return true;
+    }
+    let cur = &words[i];
+    let next = &words[i + 1];
+    is_clause_end(&cur.text) || next.start_ms.saturating_sub(cur.end_ms) >= CLAUSE_PAUSE_MS
+}
+
+fn snap_start_index(words: &[Word], first_idx: usize, last_idx: usize) -> usize {
+    if is_sentence_start(words, first_idx) {
+        return first_idx;
+    }
+    let anchor_ms = words[first_idx].start_ms;
+    let end_ms = words[last_idx].end_ms;
+    let valid_candidate =
+        |i: usize| i <= last_idx && end_ms.saturating_sub(words[i].start_ms) >= MIN_SANE_SEGMENT_MS;
+    // Distancia en habla afectada (sin penalizar el silencio después de un punto).
+    let speech_dist = |i: usize| {
+        if i <= first_idx {
+            anchor_ms.saturating_sub(words[i].start_ms)
+        } else {
+            words[i - 1].end_ms.saturating_sub(anchor_ms)
+        }
+    };
+
+    // 1. Prioridad a inicios de oración reales (hasta 2.0 s de habla atrás o adelante).
+    let best_sentence = (0..=last_idx)
+        .filter(|&i| valid_candidate(i) && is_sentence_start(words, i) && speech_dist(i) <= 2_000)
+        .min_by_key(|&i| speech_dist(i));
+    if let Some(idx) = best_sentence {
+        return idx;
+    }
+
+    // 2. Fallback a frontera de cláusula/pausa breve (±1.5 s de habla).
+    (0..=last_idx)
+        .filter(|&i| valid_candidate(i) && is_clause_start(words, i) && speech_dist(i) <= 1_500)
+        .min_by_key(|&i| speech_dist(i))
+        .unwrap_or(first_idx)
+}
+
+fn snap_end_index(words: &[Word], first_idx: usize, last_idx: usize) -> usize {
+    if is_sentence_end_at(words, last_idx) {
+        return last_idx;
+    }
+    let anchor_ms = words[last_idx].end_ms;
+    let start_ms = words[first_idx].start_ms;
+    let valid_candidate = |i: usize| {
+        i >= first_idx && words[i].end_ms.saturating_sub(start_ms) >= MIN_SANE_SEGMENT_MS
+    };
+    // Distancia en habla afectada (sin penalizar el silencio antes de la frase siguiente).
+    let speech_dist = |i: usize| {
+        if i < last_idx {
+            anchor_ms.saturating_sub(words[i + 1].start_ms)
+        } else {
+            words[i].end_ms.saturating_sub(anchor_ms)
+        }
+    };
+
+    // 1. Prioridad a fines de oración reales (hasta 2.0 s de habla atrás o adelante).
+    let best_sentence = (first_idx..words.len())
+        .filter(|&i| valid_candidate(i) && is_sentence_end_at(words, i) && speech_dist(i) <= 2_000)
+        .min_by_key(|&i| speech_dist(i));
+    if let Some(idx) = best_sentence {
+        return idx;
+    }
+
+    // 2. Fallback a fin de cláusula/pausa breve (±1.5 s de habla).
+    (first_idx..words.len())
+        .filter(|&i| valid_candidate(i) && is_clause_end_at(words, i) && speech_dist(i) <= 1_500)
+        .min_by_key(|&i| speech_dist(i))
+        .unwrap_or(last_idx)
 }
 
 /// Ajusta lo que devolvió el LLM a algo renderizable, **sin imponer duración**.
@@ -668,5 +901,38 @@ mod tests {
         let words = vec![word("a", 0, 1_000), word("b", 1_000, 2_500)];
         assert_eq!(transcript_end_ms(&words), 2_500);
         assert_eq!(transcript_end_ms(&[]), 0);
+    }
+
+    #[test]
+    fn snap_segments_drops_orphan_tail_and_pads_into_silence_gaps() {
+        let words = vec![
+            word("Todo", 8_000, 8_400),
+            word("un", 8_400, 8_700),
+            word("desastre.", 8_700, 9_200),
+            // Hueco de 400 ms (9_200..9_600) antes de la oración principal:
+            word("La", 9_600, 9_900),
+            word("clave", 9_900, 10_400),
+            word("fue", 10_400, 10_800),
+            word("empezar", 10_800, 11_400),
+            word("de", 11_400, 11_700),
+            word("nuevo.", 11_700, 12_300),
+            // Hueco de 500 ms (12_300..12_800) antes de la oración siguiente:
+            word("Porque", 12_800, 13_200),
+            word("después", 13_200, 13_700),
+        ];
+
+        // El LLM cortó en 8_600 (mordiendo "un desastre." de la frase anterior)
+        // y en 13_300 (colando "Porque" de la frase siguiente).
+        let raw = vec![segment(8_600, 13_300)];
+        let snapped = snap_segments_to_words(raw, &words);
+        assert_eq!(snapped.len(), 1);
+        // Debe arrancar en "La" (9_600) menos PRE_ROLL_MS (120) = 9_480,
+        // y terminar en "nuevo." (12_300) más POST_ROLL_MS (180) = 12_480.
+        assert_eq!(snapped[0].start_ms, 9_600 - PRE_ROLL_MS);
+        assert_eq!(snapped[0].end_ms, 12_300 + POST_ROLL_MS);
+
+        // Y es idempotente si se vuelve a pasar en render_selected.
+        let again = snap_segments_to_words(snapped.clone(), &words);
+        assert_eq!(again, snapped);
     }
 }

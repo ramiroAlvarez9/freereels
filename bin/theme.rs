@@ -1,8 +1,7 @@
-//! Sistema de diseño de FreeReels — Ruta A «Calma tonal» (Apple HIG dark-first).
+//! Tema visual dark-first de FreeReels.
 //!
-//! Fuente de verdad: `docs/design/freereels-system-design/free-reels-handoff.md`
-//! y `free-reels-canvas.html`. Superficies sólidas, un solo accent (`#0A84FF`),
-//! verde reservado a «listo» y rojo reservado a error. Sin blur ni decoración.
+//! Superficies sólidas, un solo accent (`#0A84FF`), verde reservado a «listo»
+//! y rojo reservado a error.
 
 use freereels::app::State;
 use iced::font::{Family, Font, Weight};
@@ -390,22 +389,67 @@ pub fn step_btn(active: bool) -> impl Fn(&Theme, button::Status) -> button::Styl
     }
 }
 
-pub fn candidate_row_btn(selected: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+pub fn candidate_row_card(selected: bool) -> impl Fn(&Theme) -> container::Style {
+    move |_theme| container::Style {
+        background: Some(Background::Color(if selected {
+            ACCENT_SOFT
+        } else {
+            SURFACE
+        })),
+        border: Border {
+            color: if selected {
+                Color::from_rgba(10.0 / 255.0, 132.0 / 255.0, 1.0, 0.35)
+            } else {
+                SEP
+            },
+            width: 1.0,
+            radius: RADIUS_CARD.into(),
+        },
+        ..container::Style::default()
+    }
+}
+
+pub fn reason_box(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(SURFACE_2)),
+        border: Border {
+            color: SEP_STRONG,
+            width: 1.0,
+            radius: RADIUS_ROW.into(),
+        },
+        ..container::Style::default()
+    }
+}
+
+pub fn preview_frame_box(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(Color::from_rgb8(0x12, 0x12, 0x14))),
+        border: Border {
+            color: SEP_STRONG,
+            width: 1.0,
+            radius: RADIUS_CONTROL.into(),
+        },
+        ..container::Style::default()
+    }
+}
+
+pub fn preview_overlay_btn(playing: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_theme, status| {
-        let bg = match (selected, status) {
-            (true, button::Status::Hovered | button::Status::Pressed) => {
-                Some(Background::Color(ACCENT_SOFT_2))
-            }
-            (true, _) => Some(Background::Color(ACCENT_SOFT)),
+        let bg = match (playing, status) {
+            (true, _) => Color::from_rgba(10.0 / 255.0, 132.0 / 255.0, 1.0, 0.88),
             (false, button::Status::Hovered | button::Status::Pressed) => {
-                Some(Background::Color(SURFACE_2))
+                Color::from_rgba(0.0, 0.0, 0.0, 0.82)
             }
-            (false, _) => None,
+            (false, _) => Color::from_rgba(0.0, 0.0, 0.0, 0.65),
         };
         button::Style {
-            background: bg,
-            text_color: if selected { FG } else { FG_2 },
-            border: border::rounded(RADIUS_ROW),
+            background: Some(Background::Color(bg)),
+            text_color: FG,
+            border: Border {
+                color: Color::from_rgba(1.0, 1.0, 1.0, 0.18),
+                width: 1.0,
+                radius: RADIUS_CONTROL.into(),
+            },
             shadow: Shadow::default(),
             snap: true,
         }

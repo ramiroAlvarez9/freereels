@@ -112,6 +112,12 @@ pub fn cache_dir() -> PathBuf {
     data_dir().join("cache")
 }
 
+/// Directorio donde se guardan las transcripciones cacheadas por huella SHA-256
+/// del archivo de video.
+pub fn transcript_cache_dir() -> PathBuf {
+    cache_dir().join("transcripts")
+}
+
 /// Nombre de la carpeta de una corrida. Incluye el timestamp para que dos
 /// corridas no se pisen los clips (`01-...mp4` se repite en todas).
 pub fn run_dir_name(created_at_unix: u64) -> String {

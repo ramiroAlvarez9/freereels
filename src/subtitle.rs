@@ -84,6 +84,21 @@ pub fn ass_timestamp(ms: u64) -> String {
     format!("{h}:{m:02}:{s:02}.{cs:02}")
 }
 
+/// ¿La palabra pertenece al segmento `[segment_start_ms, segment_end_ms]`?
+///
+/// Usa el punto medio de la palabra para que una palabra vecina que apenas
+/// toca el borde (`prev.end_ms == segment_start_ms` o
+/// `next.start_ms == segment_end_ms`) o queda mordida unos milisegundos no se
+/// cuele como palabra suelta al inicio o al final del clip. Una palabra de
+/// duración cero dentro del rango sí cuenta.
+pub fn word_in_segment(word: &Word, segment_start_ms: u64, segment_end_ms: u64) -> bool {
+    if word.start_ms == word.end_ms {
+        return word.start_ms >= segment_start_ms && word.end_ms <= segment_end_ms;
+    }
+    let mid_ms = word.start_ms + word.end_ms.saturating_sub(word.start_ms) / 2;
+    mid_ms >= segment_start_ms && mid_ms < segment_end_ms
+}
+
 /// Agrupa las palabras del segmento en cues de hasta `words_per_line`,
 /// **restando el inicio del segmento** para obtener el tiempo local del clip.
 ///
@@ -94,10 +109,7 @@ pub fn build_cues(words: &[Word], segment_start_ms: u64, segment_end_ms: u64) ->
     let mut chunk: Vec<&Word> = Vec::new();
 
     for word in words {
-        // Una palabra de duración cero (transcripción rara) tiene que contar:
-        // descartarla pierde texto. Solo se descarta lo que está claramente
-        // fuera de rango.
-        if word.end_ms < segment_start_ms || word.start_ms > segment_end_ms {
+        if !word_in_segment(word, segment_start_ms, segment_end_ms) {
             continue;
         }
         chunk.push(word);
@@ -230,7 +242,9 @@ mod tests {
     fn words_outside_segment_are_dropped() {
         let words = vec![
             word("antes", 0, 500),
+            word("pegada_anterior.", 8_500, 9_000),
             word("dentro", 10_000, 10_500),
+            word("pegada_siguiente", 12_000, 12_500),
             word("despues", 30_000, 30_500),
         ];
         let cues = build_cues(&words, 9_000, 12_000);

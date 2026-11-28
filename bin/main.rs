@@ -12,8 +12,8 @@ use freereels::render;
 use iced::alignment::{Horizontal, Vertical};
 use iced::widget::text::Wrapping;
 use iced::widget::{
-    Column, Row, button, column, container, mouse_area, pin, progress_bar, row, scrollable, space,
-    stack, text, text_input,
+    Column, Row, button, column, container, image, mouse_area, pin, progress_bar, row, scrollable,
+    space, stack, text, text_input,
 };
 use iced::{Color, Element, Length, Subscription};
 
@@ -164,14 +164,14 @@ fn selector_chip(state: &State) -> Element<'_, Message> {
 
 fn toolbar_status(state: &State, active: Step) -> Option<Element<'_, Message>> {
     if state.screen == Screen::Analyzing {
-        return Some(status_spinner("Analizando…"));
+        return Some(status_spinner("Analizando…", state.spinner_deg));
     }
     if state.screen == Screen::FindingCandidates {
         let label = match state.progress {
             Some(Progress::Selecting) => "Seleccionando…",
             _ => "Transcribiendo…",
         };
-        return Some(status_spinner(label));
+        return Some(status_spinner(label, state.spinner_deg));
     }
     if state.screen == Screen::Working {
         return Some(status_pill(theme::SUCCESS, "ffmpeg listo"));
@@ -195,9 +195,9 @@ fn status_pill(dot_color: Color, label: &str) -> Element<'_, Message> {
     .into()
 }
 
-fn status_spinner(label: &str) -> Element<'_, Message> {
+fn status_spinner(label: &str, deg: f32) -> Element<'_, Message> {
     row![
-        icons::loader(13.0, theme::ACCENT),
+        icons::loader(13.0, theme::ACCENT, deg),
         text(label).size(12).color(theme::FG_2),
     ]
     .spacing(6)
@@ -555,9 +555,9 @@ fn setup_ffmpeg_item(state: &State) -> Element<'_, Message> {
             .into(),
         ),
         FfmpegState::Checking | FfmpegState::Unknown => (
-            setup_icon(icons::loader(16.0, theme::ACCENT)),
+            setup_icon(icons::loader(16.0, theme::ACCENT, state.spinner_deg)),
             row![
-                icons::loader(13.0, theme::ACCENT),
+                icons::loader(13.0, theme::ACCENT, state.spinner_deg),
                 text("Verificando ffmpeg…").size(13).color(theme::FG_2),
             ]
             .spacing(7)
@@ -640,7 +640,7 @@ fn setup_chatgpt_item(state: &State) -> Element<'_, Message> {
                 column![
                     title_row,
                     row![
-                        icons::loader(13.0, theme::ACCENT),
+                        icons::loader(13.0, theme::ACCENT, state.spinner_deg),
                         text("Conectando en el navegador…")
                             .size(13)
                             .color(theme::FG_2),
@@ -750,7 +750,7 @@ fn video_view(state: &State) -> Element<'_, Message> {
             file_card(&name, &state.source_input, None),
             container(
                 row![
-                    icons::loader(16.0, theme::ACCENT),
+                    icons::loader(16.0, theme::ACCENT, state.spinner_deg),
                     column![
                         text("Analizando video…")
                             .size(13)
@@ -823,7 +823,7 @@ fn video_view(state: &State) -> Element<'_, Message> {
                 ]
                 .spacing(10)
                 .align_y(Vertical::Center),
-                text("El recorte se centra en el cuadro vertical 9:16. En el MVP es siempre centrado.")
+                text("El recorte 9:16 sigue automáticamente la cara del hablante (o se centra si no hay caras).")
                     .size(13)
                     .color(theme::MUTED),
             ]
@@ -960,7 +960,7 @@ fn candidates_view(state: &State) -> Element<'_, Message> {
         };
         let loading = container(
             column![
-                icons::loader(24.0, theme::ACCENT),
+                icons::loader(24.0, theme::ACCENT, state.spinner_deg),
                 text(stage_title)
                     .size(17)
                     .font(theme::FONT_SANS_SEMIBOLD)
@@ -1086,39 +1086,45 @@ fn candidates_view(state: &State) -> Element<'_, Message> {
 
     let col_header = container(
         row![
-            space::Space::new().width(30),
-            text("TÍTULO")
+            space::Space::new().width(36),
+            text("TÍTULO Y PREVIEW")
                 .size(11)
                 .font(theme::FONT_SANS_SEMIBOLD)
                 .color(theme::MUTED_2)
-                .width(Length::FillPortion(10)),
+                .width(248),
             text("RANGO")
                 .size(11)
                 .font(theme::FONT_SANS_SEMIBOLD)
                 .color(theme::MUTED_2)
-                .width(150),
+                .width(168),
             text("DUR.")
                 .size(11)
                 .font(theme::FONT_SANS_SEMIBOLD)
                 .color(theme::MUTED_2)
-                .width(56),
+                .width(64),
             text("MOTIVO")
                 .size(11)
                 .font(theme::FONT_SANS_SEMIBOLD)
                 .color(theme::MUTED_2)
-                .width(Length::FillPortion(13)),
+                .width(Length::Fill),
+            text("TRANSCRIPCIÓN")
+                .size(11)
+                .font(theme::FONT_SANS_SEMIBOLD)
+                .color(theme::MUTED_2)
+                .width(184),
         ]
+        .spacing(14)
         .align_y(Vertical::Center),
     )
-    .padding([0, 22])
-    .height(24);
+    .padding([0, 26])
+    .height(26);
 
-    let mut rows = Column::new().spacing(2);
+    let mut rows = Column::new().spacing(10);
     for (index, candidate) in state.candidates.iter().enumerate() {
-        rows = rows.push(candidate_row(index, candidate));
+        rows = rows.push(candidate_row(state, index, candidate));
     }
 
-    let list = scrollable(container(rows).width(Length::Fill).padding([0, 10]))
+    let list = scrollable(container(rows).width(Length::Fill).padding([4, 14]))
         .height(Length::Fill)
         .style(theme::scroll_style);
 
@@ -1153,8 +1159,15 @@ fn candidates_view(state: &State) -> Element<'_, Message> {
         .into()
 }
 
-fn candidate_row(index: usize, candidate: &app::Candidate) -> Element<'_, Message> {
+fn candidate_row<'a>(
+    state: &'a State,
+    index: usize,
+    candidate: &'a app::Candidate,
+) -> Element<'a, Message> {
     let is_sel = candidate.selected;
+    let is_playing = state.playing_candidate == Some(index);
+    let is_copied = state.copied_candidate == Some(index);
+
     let dur_secs = candidate
         .segment
         .end_ms
@@ -1182,52 +1195,167 @@ fn candidate_row(index: usize, candidate: &app::Candidate) -> Element<'_, Messag
             .into()
     };
 
-    let content = row![
-        container(check_box).width(30).align_y(Vertical::Center),
+    let check_hit = button(
+        container(check_box)
+            .width(36)
+            .padding([4, 0])
+            .align_x(Horizontal::Center),
+    )
+    .on_press(Message::ToggleCandidate(index))
+    .padding(0)
+    .style(theme::switch_hit_btn);
+
+    // 1. Título arriba + Preview del video (pelado, sin subtítulos) abajo.
+    let title_clickable = mouse_area(
+        text(&candidate.segment.title)
+            .size(15)
+            .font(if is_sel {
+                theme::FONT_SANS_SEMIBOLD
+            } else {
+                theme::FONT_SANS_MEDIUM
+            })
+            .color(if is_sel { theme::FG } else { theme::FG_2 })
+            .wrapping(Wrapping::Word),
+    )
+    .on_press(Message::ToggleCandidate(index));
+
+    let frame_visual: Element<'_, Message> = if let Some(handle) = candidate.preview_frame() {
+        image(handle.clone())
+            .width(app::PREVIEW_W)
+            .height(app::PREVIEW_H)
+            .into()
+    } else {
+        container(icons::video(22.0, theme::MUTED_2))
+            .width(app::PREVIEW_W)
+            .height(app::PREVIEW_H)
+            .center_x(app::PREVIEW_W)
+            .center_y(app::PREVIEW_H)
+            .into()
+    };
+
+    let play_badge = button(
+        row![
+            if is_playing {
+                icons::stop(10.0, theme::ACCENT_ON)
+            } else {
+                icons::play(10.0, theme::ACCENT_ON)
+            },
+            text(if is_playing { "Detener" } else { "Preview" })
+                .size(11)
+                .font(theme::FONT_SANS_MEDIUM)
+                .color(theme::FG),
+        ]
+        .spacing(5)
+        .align_y(Vertical::Center),
+    )
+    .on_press(Message::TogglePreview(index))
+    .padding([4, 9])
+    .style(theme::preview_overlay_btn(is_playing));
+
+    let preview_box = mouse_area(
         container(
-            text(&candidate.segment.title)
-                .size(15)
-                .font(if is_sel {
-                    theme::FONT_SANS_MEDIUM
-                } else {
-                    theme::FONT_SANS
-                })
-                .color(if is_sel { theme::FG } else { theme::FG_2 })
-                .wrapping(Wrapping::None),
+            stack![
+                frame_visual,
+                container(play_badge)
+                    .width(app::PREVIEW_W)
+                    .height(app::PREVIEW_H)
+                    .padding(8)
+                    .align_x(Horizontal::Left)
+                    .align_y(Vertical::Bottom),
+            ]
+            .width(app::PREVIEW_W)
+            .height(app::PREVIEW_H),
         )
-        .width(Length::FillPortion(10))
-        .padding([0, 14])
-        .clip(true),
+        .width(app::PREVIEW_W)
+        .height(app::PREVIEW_H)
+        .clip(true)
+        .style(theme::preview_frame_box),
+    )
+    .on_press(Message::TogglePreview(index));
+
+    let title_and_preview = column![title_clickable, preview_box].spacing(8).width(248);
+
+    // 2. Rango y duración.
+    let range_col = container(
         text(range)
             .size(13)
             .font(theme::FONT_MONO)
             .color(theme::FG_2)
-            .width(150)
             .wrapping(Wrapping::None),
+    )
+    .width(168)
+    .padding([4, 0]);
+
+    let dur_col = container(
         text(format!("{dur_secs:.0} s"))
-            .size(12)
+            .size(13)
             .font(theme::FONT_MONO)
             .color(theme::MUTED)
-            .width(56)
             .wrapping(Wrapping::None),
-        container(
-            text(&candidate.segment.reason)
-                .size(13)
-                .color(theme::MUTED)
-                .wrapping(Wrapping::None),
-        )
-        .width(Length::FillPortion(13))
-        .clip(true),
+    )
+    .width(64)
+    .padding([4, 0]);
+
+    // 3. Motivo en un textbox amplio que muestra todo el texto sin recortar.
+    let reason_box = container(
+        text(&candidate.segment.reason)
+            .size(13)
+            .color(theme::FG_2)
+            .wrapping(Wrapping::Word),
+    )
+    .width(Length::Fill)
+    .padding([10, 12])
+    .style(theme::reason_box);
+
+    // 4. Columna "Copiar transcripción".
+    let copy_btn_content = if is_copied {
+        row![
+            icons::check(13.0, theme::SUCCESS),
+            text("¡Copiada!")
+                .size(12)
+                .font(theme::FONT_SANS_MEDIUM)
+                .color(theme::SUCCESS),
+        ]
+        .spacing(6)
+        .align_y(Vertical::Center)
+    } else {
+        row![
+            icons::copy(13.0, theme::FG_2),
+            text("Copiar transcripción")
+                .size(12)
+                .font(theme::FONT_SANS_MEDIUM)
+                .color(theme::FG),
+        ]
+        .spacing(6)
+        .align_y(Vertical::Center)
+    };
+
+    let copy_col = container(
+        button(copy_btn_content)
+            .on_press(Message::CopyCandidateTranscript(index))
+            .height(32)
+            .padding([0, 12])
+            .style(theme::secondary_btn),
+    )
+    .width(184)
+    .align_y(Vertical::Top);
+
+    let content = row![
+        check_hit,
+        title_and_preview,
+        range_col,
+        dur_col,
+        reason_box,
+        copy_col,
     ]
-    .align_y(Vertical::Center)
+    .spacing(14)
+    .align_y(Vertical::Top)
     .width(Length::Fill);
 
-    button(content)
-        .on_press(Message::ToggleCandidate(index))
+    container(content)
         .width(Length::Fill)
-        .height(46)
-        .padding([0, 12])
-        .style(theme::candidate_row_btn(is_sel))
+        .padding([14, 12])
+        .style(theme::candidate_row_card(is_sel))
         .into()
 }
 
@@ -1316,7 +1444,7 @@ fn render_view(state: &State) -> Element<'_, Message> {
             pane_col = pane_col.push(
                 container(
                     row![
-                        icons::loader(16.0, theme::ACCENT),
+                        icons::loader(16.0, theme::ACCENT, state.spinner_deg),
                         column![
                             text("Clip actual").size(12).color(theme::MUTED),
                             text(&current.title)
@@ -1355,7 +1483,7 @@ fn render_view(state: &State) -> Element<'_, Message> {
                 let indicator: Element<'_, Message> = if is_finished {
                     status_dot(theme::SUCCESS)
                 } else if is_current {
-                    icons::loader(12.0, theme::ACCENT).into()
+                    icons::loader(12.0, theme::ACCENT, state.spinner_deg).into()
                 } else {
                     status_dot(theme::MUTED_2)
                 };

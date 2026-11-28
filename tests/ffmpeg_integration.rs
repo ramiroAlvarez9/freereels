@@ -680,3 +680,44 @@ fn bad_filter_produces_a_clear_failure() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn tracked_crop_expression_is_accepted_by_ffmpeg() {
+    let Some(ffmpeg) = have_ffmpeg() else {
+        eprintln!("SKIP: ffmpeg no disponible");
+        return;
+    };
+    let dir = workdir("tracked-crop");
+    let src = make_source(&ffmpeg, &dir, 1280, 720);
+
+    // Dos hablantes simulados: primero izquierda (x=250), luego derecha (x=1000).
+    let samples = [
+        Some(250.0),
+        Some(250.0),
+        Some(250.0),
+        Some(1000.0),
+        Some(1000.0),
+        Some(1000.0),
+    ];
+    let track = freereels::face::smooth_track(&samples, 1280, 720, 3.0);
+    assert!(track.filter().contains("if(lt(t\\,"));
+
+    let (_, scaled) = scale_then_crop(track.base);
+    let filter = freereels::render::build_tracked_filter_chain(&track.filter(), scaled, None);
+    let out = dir.join("tracked.mp4");
+    run_ffmpeg(
+        &ffmpeg,
+        &[
+            "-y".into(),
+            "-i".into(),
+            src.to_str().unwrap().into(),
+            "-vf".into(),
+            filter.clone(),
+            "-c:v".into(),
+            "libx264".into(),
+            out.to_str().unwrap().into(),
+        ],
+    );
+    assert_eq!(probe_dimensions(&ffmpeg, &out), (OUT_W, OUT_H));
+    let _ = std::fs::remove_dir_all(&dir);
+}
