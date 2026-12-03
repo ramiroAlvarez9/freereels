@@ -55,8 +55,10 @@ self-contained, engaging segments that would make good vertical clips. Prefer se
 seconds, but respect sentence boundaries: always use the exact start_ms from the beginning of a \
 complete sentence/line and the exact end_ms from the end of a complete sentence/line; never \
 interpolate timestamps mid-line or start mid-sentence. Times must be inside this slice and \
-non-overlapping. Each item: {\"start_ms\": number, \"end_ms\": number, \"title\": \"3-9 words in the \
-transcript language\", \"reason\": \"one short sentence\"}.";
+non-overlapping. Each item: {\"start_ms\": number, \"end_ms\": number, \"title\": \"3-9 word punchy \
+on-screen hook headline in the transcript language (grounded in the segment, reframe rather than \
+repeating opening words verbatim; plain text, no quotes, hashtags, or emojis)\", \
+\"reason\": \"one short sentence\"}.";
 
 /// Sesión persistida en el keychain. Un registro por `client_id` emitido.
 ///
@@ -761,8 +763,13 @@ fn browser_command(url: &str) -> std::process::Command {
 
 #[cfg(target_os = "windows")]
 fn browser_command(url: &str) -> std::process::Command {
-    let mut command = std::process::Command::new("cmd");
-    command.args(["/C", "start", "", url]);
+    use std::os::windows::process::CommandExt;
+    // `cmd /C start "" <url>` parte la URL en cada `&` no entrecomillado (bug
+    // real con `client_id=...&redirect_uri=...`). `rundll32` pasa la URL entera
+    // sin pasar por el parser de `cmd.exe`.
+    let mut command = std::process::Command::new("rundll32.exe");
+    command.args(["url.dll,FileProtocolHandler", url]);
+    command.creation_flags(0x0800_0000);
     command
 }
 

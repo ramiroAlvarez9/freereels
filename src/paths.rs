@@ -87,7 +87,18 @@ impl Platform {
                         .join("bin")
                 })
                 .collect(),
-            Platform::Windows | Platform::Linux => Vec::new(),
+            Platform::Windows => {
+                let local_app_data = std::env::var_os("LOCALAPPDATA")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| home().join("AppData").join("Local"));
+                vec![
+                    local_app_data
+                        .join("Microsoft")
+                        .join("WinGet")
+                        .join("Links"),
+                ]
+            }
+            Platform::Linux => Vec::new(),
         }
     }
 }
@@ -240,11 +251,13 @@ mod tests {
     }
 
     #[test]
-    fn macos_includes_homebrew_ffmpeg_full_dirs() {
-        let dirs = Platform::MacOs.system_tool_dirs();
-        assert_eq!(dirs.len(), 2);
-        assert!(dirs.iter().all(|dir| dir.ends_with("bin")));
-        assert!(Platform::Windows.system_tool_dirs().is_empty());
+    fn system_tool_dirs_cover_macos_homebrew_and_windows_winget() {
+        let mac_dirs = Platform::MacOs.system_tool_dirs();
+        assert_eq!(mac_dirs.len(), 2);
+        assert!(mac_dirs.iter().all(|dir| dir.ends_with("bin")));
+        let win_dirs = Platform::Windows.system_tool_dirs();
+        assert_eq!(win_dirs.len(), 1);
+        assert!(win_dirs[0].ends_with("Links"));
         assert!(Platform::Linux.system_tool_dirs().is_empty());
     }
 

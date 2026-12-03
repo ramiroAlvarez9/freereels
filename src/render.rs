@@ -271,6 +271,12 @@ pub fn build_tracked_filter_chain(
     if let Some(path) = ass_path {
         chain.push_str(",ass=");
         chain.push_str(&escape_filter_path(path));
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            chain.push_str(":fontsdir=");
+            chain.push_str(&escape_filter_path(parent));
+        }
     }
     chain
 }
@@ -394,9 +400,17 @@ pub fn render_clip(ffmpeg: &Path, request: &RenderRequest<'_>) -> anyhow::Result
 
     // Cues relativos al inicio del clip. Se usan los tiempos **ya recortados**:
     // si el segmento pedía 10 s de un video de 2 s, no debe quedar texto
-    // flotando después del final.
+    // flotando después del final. El título del segmento se quema arriba del
+    // reel durante el arranque, igual que `hook_title` en SupoClip.
     let cues = subtitle::build_cues(request.words, timing.start_ms, timing.end_ms);
-    let ass = subtitle::build_ass(&cues, request.style, OUT_W, OUT_H);
+    let ass = subtitle::build_ass_with_title(
+        &cues,
+        request.style,
+        Some(&request.segment.title),
+        timing.duration_ms(),
+        OUT_W,
+        OUT_H,
+    );
 
     // TempDir se libera solo, incluso si ffmpeg falla a mitad de camino.
     let temp = tempfile::Builder::new()
@@ -406,6 +420,11 @@ pub fn render_clip(ffmpeg: &Path, request: &RenderRequest<'_>) -> anyhow::Result
     let ass_path = temp.path().join("captions.ass");
     std::fs::write(&ass_path, ass)
         .with_context(|| format!("no se pudo escribir {}", ass_path.display()))?;
+    for (font_file, font_bytes) in subtitle::EMBEDDED_FONTS {
+        let font_path = temp.path().join(font_file);
+        std::fs::write(&font_path, font_bytes)
+            .with_context(|| format!("no se pudo escribir la fuente {}", font_path.display()))?;
+    }
 
     let track = face::track_segment(ffmpeg, request.source, timing, info.width, info.height)
         .unwrap_or_else(|_| face::CropTrack::centered(info.width, info.height));
@@ -718,7 +737,7 @@ mod tests {
             chain,
             "crop=606:1080:656:0,\
              scale=1080:1920:force_original_aspect_ratio=increase,\
-             crop=1080:1920:0:2,ass=/tmp/subs.ass"
+             crop=1080:1920:0:2,ass=/tmp/subs.ass:fontsdir=/tmp"
         );
     }
 

@@ -108,6 +108,13 @@ static COPY: LazyLock<svg::Handle> = LazyLock::new(|| {
     )
 });
 
+static PENCIL: LazyLock<svg::Handle> = LazyLock::new(|| {
+    svg::Handle::from_memory(
+        br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z"/><path d="m15 5 4 4"/></svg>"#
+            .as_slice(),
+    )
+});
+
 fn render_icon(handle: &svg::Handle, size: f32, color: Color) -> Svg<'static, Theme> {
     svg(handle.clone())
         .width(size)
@@ -170,4 +177,8 @@ pub fn stop(size: f32, color: Color) -> Svg<'static, Theme> {
 
 pub fn copy(size: f32, color: Color) -> Svg<'static, Theme> {
     render_icon(&COPY, size, color)
+}
+
+pub fn pencil(size: f32, color: Color) -> Svg<'static, Theme> {
+    render_icon(&PENCIL, size, color)
 }

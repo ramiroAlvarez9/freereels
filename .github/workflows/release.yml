@@ -1,0 +1,60 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag del release (ej. v0.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    name: Windows (x86_64 MSVC)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run unit tests on Windows
+        run: cargo test --lib --locked
+
+      - name: Build freereels.exe
+        run: cargo build --release --locked --bin freereels
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          $tag = if ($env:INPUT_TAG) { $env:INPUT_TAG } else { $env:REF_NAME }
+          $exe = "target/release/freereels.exe"
+          if (-not (Test-Path $exe)) {
+            throw "No se encontró $exe"
+          }
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag $exe --clobber
+          } else {
+            $notes = @(
+              'Binario nativo para Windows x64 (`freereels.exe`).',
+              '',
+              '### Requisito en Windows',
+              'Necesitás `ffmpeg` completo (`libass` + `libx264`). Si no lo tenés instalado, corré en PowerShell:',
+              '```powershell',
+              'winget install Gyan.FFmpeg',
+              '```'
+            ) -join "`n"
+            gh release create $tag $exe --title "FreeReels $tag" --notes $notes
+          }

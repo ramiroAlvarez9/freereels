@@ -1,3 +1,4 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 //! FreeReels — UI iced (Ruta A «Calma tonal», Apple HIG dark-first).
 //!
 //! El binario es deliberadamente delgado: **toda la lógica de estado vive en
@@ -718,7 +719,6 @@ fn setup_chatgpt_item(state: &State) -> Element<'_, Message> {
 
 fn video_view(state: &State) -> Element<'_, Message> {
     if let Some(err) = &state.source_error {
-        let head = content_header("Video", "Revisá el archivo antes de transcribir.", None);
         let banner = error_banner(
             "No se pudo leer el video",
             err,
@@ -730,19 +730,18 @@ fn video_view(state: &State) -> Element<'_, Message> {
         let body = container(column![banner].max_width(640))
             .width(Length::Fill)
             .height(Length::Fill)
-            .padding([6, 24]);
+            .padding([20, 24]);
         let foot = content_footer_hint(
             "El video no se pudo analizar.",
             primary_button_lg("Analizar", None),
         );
-        return column![head, body, foot]
+        return column![body, foot]
             .width(Length::Fill)
             .height(Length::Fill)
             .into();
     }
 
     if state.screen == Screen::Analyzing {
-        let head = content_header("Video", "Leyendo el archivo…", None);
         let name = state
             .source_file_name()
             .unwrap_or_else(|| state.source_input.clone());
@@ -779,19 +778,18 @@ fn video_view(state: &State) -> Element<'_, Message> {
         let body = container(cards)
             .width(Length::Fill)
             .height(Length::Fill)
-            .padding([6, 24]);
+            .padding([20, 24]);
         let foot = content_footer_hint(
             "Esto tarda unos segundos.",
             primary_button_lg("Analizar", None),
         );
-        return column![head, body, foot]
+        return column![body, foot]
             .width(Length::Fill)
             .height(Length::Fill)
             .into();
     }
 
     if let Some(info) = &state.source {
-        let head = content_header("Video", "Revisá el archivo antes de transcribir.", None);
         let name = state
             .source_file_name()
             .unwrap_or_else(|| info.path.display().to_string());
@@ -840,7 +838,7 @@ fn video_view(state: &State) -> Element<'_, Message> {
         .spacing(12)
         .max_width(640);
 
-        let scroll = scrollable(container(cards).width(Length::Fill).padding([6, 24]))
+        let scroll = scrollable(container(cards).width(Length::Fill).padding([20, 24]))
             .height(Length::Fill)
             .style(theme::scroll_style);
 
@@ -856,18 +854,13 @@ fn video_view(state: &State) -> Element<'_, Message> {
                     .then_some(Message::FindCandidates),
             ),
         );
-        return column![head, scroll, foot]
+        return column![scroll, foot]
             .width(Length::Fill)
             .height(Length::Fill)
             .into();
     }
 
     if !state.source_input.trim().is_empty() {
-        let head = content_header(
-            "Video",
-            "Analizá el archivo elegido para verificar duración, resolución y recorte.",
-            None,
-        );
         let name = state
             .source_file_name()
             .unwrap_or_else(|| state.source_input.clone());
@@ -881,7 +874,7 @@ fn video_view(state: &State) -> Element<'_, Message> {
         let body = container(cards)
             .width(Length::Fill)
             .height(Length::Fill)
-            .padding([6, 24]);
+            .padding([20, 24]);
         let foot = content_footer_split(
             ghost_button("Cambiar video", Some(Message::PickSource)),
             primary_button_lg(
@@ -889,7 +882,7 @@ fn video_view(state: &State) -> Element<'_, Message> {
                 state.setup_complete().then_some(Message::Analyze),
             ),
         );
-        return column![head, body, foot]
+        return column![body, foot]
             .width(Length::Fill)
             .height(Length::Fill)
             .into();
@@ -949,16 +942,11 @@ fn file_card(name: &str, meta: &str, path: Option<&str>) -> Element<'static, Mes
 
 fn candidates_view(state: &State) -> Element<'_, Message> {
     if state.screen == Screen::FindingCandidates {
-        let head = content_header(
-            "Candidatos",
-            "Buscando los mejores momentos del video.",
-            None,
-        );
         let stage_title = match state.progress {
             Some(Progress::Selecting) => "Eligiendo los mejores momentos…",
             _ => "Transcribiendo video…",
         };
-        let loading = container(
+        return container(
             column![
                 icons::loader(24.0, theme::ACCENT, state.spinner_deg),
                 text(stage_title)
@@ -986,20 +974,11 @@ fn candidates_view(state: &State) -> Element<'_, Message> {
         .width(Length::Fill)
         .height(Length::Fill)
         .center_x(Length::Fill)
-        .center_y(Length::Fill);
-
-        return column![head, loading]
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .into();
+        .center_y(Length::Fill)
+        .into();
     }
 
     if let Some(err) = &state.candidates_error {
-        let head = content_header(
-            "Candidatos",
-            "Buscando los mejores momentos del video.",
-            None,
-        );
         let actions = row![
             secondary_button(
                 "Reintentar",
@@ -1019,19 +998,18 @@ fn candidates_view(state: &State) -> Element<'_, Message> {
         let body = container(column![banner].max_width(760))
             .width(Length::Fill)
             .height(Length::Fill)
-            .padding([6, 24]);
+            .padding([20, 24]);
         let foot = content_footer_hint(
             "No se pudieron generar candidatos.",
             primary_button_lg("Generar clips", None),
         );
-        return column![head, body, foot]
+        return column![body, foot]
             .width(Length::Fill)
             .height(Length::Fill)
             .into();
     }
 
     if state.candidates.is_empty() {
-        let head = content_header("Candidatos", "Elegí los clips que querés renderizar.", None);
         let (title, sub, btn_label) = if state.prepared.is_some() {
             (
                 "No encontramos candidatos",
@@ -1058,7 +1036,7 @@ fn candidates_view(state: &State) -> Element<'_, Message> {
             "Sin candidatos disponibles.",
             primary_button_lg("Generar clips", None),
         );
-        return column![head, empty, foot]
+        return column![empty, foot]
             .width(Length::Fill)
             .height(Length::Fill)
             .into();
@@ -1077,12 +1055,6 @@ fn candidates_view(state: &State) -> Element<'_, Message> {
     } else {
         Message::SelectAllCandidates
     };
-
-    let head = content_header(
-        "Candidatos",
-        "Elegí los clips que querés renderizar.",
-        Some(ghost_button(toggle_label, Some(toggle_msg))),
-    );
 
     let col_header = container(
         row![
@@ -1116,8 +1088,7 @@ fn candidates_view(state: &State) -> Element<'_, Message> {
         .spacing(14)
         .align_y(Vertical::Center),
     )
-    .padding([0, 26])
-    .height(26);
+    .padding([12, 26]);
 
     let mut rows = Column::new().spacing(10);
     for (index, candidate) in state.candidates.iter().enumerate() {
@@ -1136,7 +1107,9 @@ fn candidates_view(state: &State) -> Element<'_, Message> {
         text(format!(" de {total} seleccionados"))
             .size(13)
             .color(theme::FG_2),
+        ghost_button(toggle_label, Some(toggle_msg)),
     ]
+    .spacing(8)
     .align_y(Vertical::Center);
 
     let cta_text = if selected > 0 {
@@ -1153,7 +1126,7 @@ fn candidates_view(state: &State) -> Element<'_, Message> {
         primary_button_lg_owned(cta_text, state.can_generate().then_some(Message::Generate)),
     );
 
-    column![head, col_header, list, foot]
+    column![col_header, list, foot]
         .width(Length::Fill)
         .height(Length::Fill)
         .into()
@@ -1205,19 +1178,73 @@ fn candidate_row<'a>(
     .padding(0)
     .style(theme::switch_hit_btn);
 
-    // 1. Título arriba + Preview del video (pelado, sin subtítulos) abajo.
-    let title_clickable = mouse_area(
-        text(&candidate.segment.title)
-            .size(15)
-            .font(if is_sel {
-                theme::FONT_SANS_SEMIBOLD
-            } else {
-                theme::FONT_SANS_MEDIUM
-            })
-            .color(if is_sel { theme::FG } else { theme::FG_2 })
-            .wrapping(Wrapping::Word),
-    )
-    .on_press(Message::ToggleCandidate(index));
+    // 1. Título arriba (con lápiz de edición inline) + Preview del video abajo.
+    let title_header: Element<'_, Message> = if state.editing_candidate_title == Some(index) {
+        let input = text_input("Título arriba del reel…", &state.candidate_title_input)
+            .id(app::CANDIDATE_TITLE_INPUT_ID)
+            .on_input(Message::CandidateTitleChanged)
+            .on_submit(Message::SaveCandidateTitle)
+            .size(13)
+            .padding([6, 8])
+            .width(Length::Fill)
+            .style(theme::text_field(false));
+        let actions = row![
+            secondary_button("Guardar", Some(Message::SaveCandidateTitle)),
+            ghost_button("Cancelar", Some(Message::CancelEditCandidateTitle)),
+        ]
+        .spacing(6)
+        .align_y(Vertical::Center);
+        column![input, actions]
+            .spacing(6)
+            .width(Length::Fill)
+            .into()
+    } else {
+        let is_empty = candidate.segment.title.trim().is_empty();
+        let display_title = if is_empty {
+            "Sin título"
+        } else {
+            candidate.segment.title.as_str()
+        };
+        let title_color = if is_empty {
+            theme::MUTED_2
+        } else if is_sel {
+            theme::FG
+        } else {
+            theme::FG_2
+        };
+        let title_clickable = container(
+            mouse_area(
+                text(display_title)
+                    .size(15)
+                    .font(if is_sel && !is_empty {
+                        theme::FONT_SANS_SEMIBOLD
+                    } else {
+                        theme::FONT_SANS_MEDIUM
+                    })
+                    .color(title_color)
+                    .wrapping(Wrapping::Word),
+            )
+            .on_press(Message::ToggleCandidate(index)),
+        )
+        .width(Length::Fill);
+
+        let edit_btn = button(
+            container(icons::pencil(13.0, theme::MUTED))
+                .center_x(Length::Fill)
+                .center_y(Length::Fill),
+        )
+        .on_press(Message::StartEditCandidateTitle(index))
+        .width(26)
+        .height(26)
+        .padding(0)
+        .style(theme::icon_btn);
+
+        row![title_clickable, edit_btn]
+            .spacing(6)
+            .align_y(Vertical::Top)
+            .width(Length::Fill)
+            .into()
+    };
 
     let frame_visual: Element<'_, Message> = if let Some(handle) = candidate.preview_frame() {
         image(handle.clone())
@@ -1260,7 +1287,7 @@ fn candidate_row<'a>(
                     .width(app::PREVIEW_W)
                     .height(app::PREVIEW_H)
                     .padding(8)
-                    .align_x(Horizontal::Left)
+                    .align_x(Horizontal::Center)
                     .align_y(Vertical::Bottom),
             ]
             .width(app::PREVIEW_W)
@@ -1273,7 +1300,7 @@ fn candidate_row<'a>(
     )
     .on_press(Message::TogglePreview(index));
 
-    let title_and_preview = column![title_clickable, preview_box].spacing(8).width(248);
+    let title_and_preview = column![title_header, preview_box].spacing(8).width(248);
 
     // 2. Rango y duración.
     let range_col = container(
@@ -1331,7 +1358,7 @@ fn candidate_row<'a>(
     };
 
     let copy_col = container(
-        button(copy_btn_content)
+        button(container(copy_btn_content).center_y(Length::Fill))
             .on_press(Message::CopyCandidateTranscript(index))
             .height(32)
             .padding([0, 12])
@@ -1365,7 +1392,6 @@ fn candidate_row<'a>(
 
 fn render_view(state: &State) -> Element<'_, Message> {
     if let Some(err) = &state.render_error {
-        let head = content_header("Renderizando", "Generando los clips elegidos.", None);
         let mut actions = Row::new()
             .spacing(8)
             .push(primary_button(
@@ -1387,23 +1413,17 @@ fn render_view(state: &State) -> Element<'_, Message> {
         let body = container(column![banner].max_width(640))
             .width(Length::Fill)
             .height(Length::Fill)
-            .padding([6, 24]);
+            .padding([20, 24]);
         let foot = content_footer_only_hint(
             "El MVP no tiene cancelación: podés reintentar o volver a los candidatos.",
         );
-        return column![head, body, foot]
+        return column![body, foot]
             .width(Length::Fill)
             .height(Length::Fill)
             .into();
     }
 
     if state.screen == Screen::Working {
-        let head = content_header(
-            "Renderizando",
-            "Generando los clips elegidos. No cierres la ventana.",
-            None,
-        );
-
         let (done, total) = match state.progress {
             Some(Progress::Rendering { done, total }) => (done, total),
             _ => (0, state.render_queue.len().max(1)),
@@ -1540,12 +1560,11 @@ fn render_view(state: &State) -> Element<'_, Message> {
             );
         }
 
-        let scroll = scrollable(container(pane_col).width(Length::Fill).padding([6, 24]))
+        let scroll = scrollable(container(pane_col).width(Length::Fill).padding([20, 24]))
             .height(Length::Fill)
             .style(theme::scroll_style);
 
         return column![
-            head,
             scroll,
             content_footer_only_hint("El render continúa en segundo plano."),
         ]
@@ -1555,7 +1574,6 @@ fn render_view(state: &State) -> Element<'_, Message> {
     }
 
     if !state.clips.is_empty() {
-        let head = content_header("Render", "El último lote ya terminó.", None);
         let card = container(
             column![
                 text("Estado").size(12).color(theme::MUTED),
@@ -1587,18 +1605,17 @@ fn render_view(state: &State) -> Element<'_, Message> {
         let body = container(card)
             .width(Length::Fill)
             .height(Length::Fill)
-            .padding([6, 24]);
+            .padding([20, 24]);
         let foot = content_footer_split(
             secondary_button("Volver a candidatos", Some(Message::BackToCandidates)),
             primary_button_lg("Ver clips", Some(Message::Navigate(Step::Clips))),
         );
-        return column![head, body, foot]
+        return column![body, foot]
             .width(Length::Fill)
             .height(Length::Fill)
             .into();
     }
 
-    let head = content_header("Render", "No hay ningún render en curso.", None);
     let next_step = if !state.candidates.is_empty() {
         Step::Candidates
     } else {
@@ -1619,7 +1636,6 @@ fn render_view(state: &State) -> Element<'_, Message> {
         )),
     );
     column![
-        head,
         empty,
         content_footer_only_hint("El render arranca cuando confirmás tu selección."),
     ]
@@ -1634,7 +1650,6 @@ fn render_view(state: &State) -> Element<'_, Message> {
 
 fn clips_view(state: &State) -> Element<'_, Message> {
     if state.clips.is_empty() {
-        let head = content_header("Clips", "Todavía no tenés clips.", None);
         let cta = if state.prepared.is_some() {
             primary_button_lg("Volver a candidatos", Some(Message::BackToCandidates))
         } else {
@@ -1650,47 +1665,34 @@ fn clips_view(state: &State) -> Element<'_, Message> {
             "Sin clips en esta sesión.",
             secondary_button("Abrir carpeta", Some(Message::OpenClipsFolder)),
         );
-        return column![head, empty, foot]
+        return column![empty, foot]
             .width(Length::Fill)
             .height(Length::Fill)
             .into();
     }
 
-    let count = state.clips.len();
-    let title = if count == 1 {
-        "1 clip listo".to_string()
-    } else {
-        format!("{count} clips listos")
-    };
     let out = app::output_dir();
 
     let head = container(
         row![
-            column![
-                text(title)
-                    .size(22)
-                    .font(theme::FONT_SANS_SEMIBOLD)
-                    .color(theme::FG),
-                row![
-                    text("Guardados en ").size(13).color(theme::MUTED),
-                    text(out)
-                        .size(12)
-                        .font(theme::FONT_MONO)
-                        .color(theme::FG_2)
-                        .wrapping(Wrapping::None),
-                ]
-                .align_y(Vertical::Center),
+            row![
+                text("Guardados en ").size(13).color(theme::MUTED),
+                text(out)
+                    .size(12)
+                    .font(theme::FONT_MONO)
+                    .color(theme::FG_2)
+                    .wrapping(Wrapping::None),
             ]
-            .spacing(3)
+            .align_y(Vertical::Center)
             .width(Length::Fill)
             .clip(true),
-            ghost_button("Nuevo video", (!state.is_busy()).then_some(Message::Reset),),
+            ghost_button("Nuevo video", (!state.is_busy()).then_some(Message::Reset)),
         ]
         .spacing(16)
-        .align_y(Vertical::Bottom),
+        .align_y(Vertical::Center),
     )
     .width(Length::Fill)
-    .padding([18, 24]);
+    .padding([14, 24]);
 
     let mut grid = Column::new().spacing(12);
     let mut index = 0;
@@ -1764,35 +1766,6 @@ fn clip_card(number: usize, clip: &freereels::model::Clip) -> Element<'_, Messag
 // ---------------------------------------------------------------------------
 // Bloques reutilizables del sistema de diseño
 // ---------------------------------------------------------------------------
-
-fn content_header<'a>(
-    title: &'a str,
-    subtitle: &'a str,
-    right_action: Option<Element<'a, Message>>,
-) -> Element<'a, Message> {
-    let mut header_row = row![
-        column![
-            text(title)
-                .size(22)
-                .font(theme::FONT_SANS_SEMIBOLD)
-                .color(theme::FG),
-            text(subtitle).size(13).color(theme::MUTED),
-        ]
-        .spacing(3)
-        .width(Length::Fill),
-    ]
-    .spacing(16)
-    .align_y(Vertical::Bottom);
-
-    if let Some(action) = right_action {
-        header_row = header_row.push(action);
-    }
-
-    container(header_row)
-        .width(Length::Fill)
-        .padding([18, 24])
-        .into()
-}
 
 fn content_footer_hint<'a>(hint: &'a str, cta: Element<'a, Message>) -> Element<'a, Message> {
     content_footer_split(text(hint).size(12).color(theme::MUTED).into(), cta)
@@ -1924,6 +1897,7 @@ fn primary_button(label: &str, on_press: Option<Message>) -> Element<'_, Message
         text(label)
             .size(13)
             .font(theme::FONT_SANS_SEMIBOLD)
+            .height(Length::Fill)
             .align_x(Horizontal::Center)
             .align_y(Vertical::Center),
     )
@@ -1939,6 +1913,7 @@ fn primary_button_lg(label: &str, on_press: Option<Message>) -> Element<'_, Mess
         text(label)
             .size(14)
             .font(theme::FONT_SANS_SEMIBOLD)
+            .height(Length::Fill)
             .align_x(Horizontal::Center)
             .align_y(Vertical::Center),
     )
@@ -1954,6 +1929,7 @@ fn primary_button_lg_owned(label: String, on_press: Option<Message>) -> Element<
         text(label)
             .size(14)
             .font(theme::FONT_SANS_SEMIBOLD)
+            .height(Length::Fill)
             .align_x(Horizontal::Center)
             .align_y(Vertical::Center),
     )
@@ -1969,6 +1945,7 @@ fn secondary_button(label: &str, on_press: Option<Message>) -> Element<'_, Messa
         text(label)
             .size(13)
             .font(theme::FONT_SANS_MEDIUM)
+            .height(Length::Fill)
             .align_x(Horizontal::Center)
             .align_y(Vertical::Center),
     )
@@ -1984,6 +1961,7 @@ fn ghost_button(label: &str, on_press: Option<Message>) -> Element<'_, Message> 
         text(label)
             .size(13)
             .font(theme::FONT_SANS_MEDIUM)
+            .height(Length::Fill)
             .align_x(Horizontal::Center)
             .align_y(Vertical::Center),
     )

@@ -14,16 +14,18 @@ use crate::model::{Clip, JobStatus, Segment, Word};
 use crate::paths;
 use crate::pipeline::{self, Pipeline, Prepared, Progress, RunMetadata, Selection};
 use crate::render;
-use crate::subtitle::CaptionStyle;
+use crate::subtitle::{CaptionPreset, CaptionStyle};
 use crate::transcribe::AssemblyAi;
 use iced::Task;
 use std::path::{Path, PathBuf};
 
-/// Dimensiones del cuadro de preview 16:9 (sin subtítulos) en la lista de candidatos.
-pub const PREVIEW_W: u32 = 224;
-pub const PREVIEW_H: u32 = 126;
-/// Duración máxima del preview de un candidato (primeros 20 segundos).
-pub const PREVIEW_MAX_SECS: f64 = 20.0;
+/// Dimensiones del cuadro de preview 9:16 vertical (sin subtítulos) en la lista de candidatos.
+pub const PREVIEW_W: u32 = 126;
+pub const PREVIEW_H: u32 = 224;
+/// ID del `text_input` para enfocar el título del candidato al tocar el lápiz.
+pub const CANDIDATE_TITLE_INPUT_ID: &str = "candidate-title-input";
+/// FPS del preview en vivo de un candidato.
+const PREVIEW_FPS: f64 = 12.0;
 
 /// En qué pantalla lógica está la app.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -97,7 +99,9 @@ pub enum FfmpegState {
 pub struct Candidate {
     pub segment: Segment,
     pub selected: bool,
-    /// Frame miniatura del segmento (video crudo, sin subtítulos).
+    /// Recorte 9:16 vertical para el preview (centrado en la cara detectada o en el cuadro).
+    pub crop: Option<render::CropRect>,
+    /// Frame miniatura vertical 9:16 del segmento (video crudo, sin subtítulos).
     pub poster: Option<iced::widget::image::Handle>,
     /// Frame en vivo mientras se está reproduciendo el preview del candidato.
     pub live_frame: Option<iced::widget::image::Handle>,
@@ -134,8 +138,8 @@ pub enum Message {
     ToggleCandidate(usize),
     SelectAllCandidates,
     SelectNoneCandidates,
-    /// Llegó el frame miniatura (poster) de un candidato.
-    CandidatePoster(usize, iced::widget::image::Handle),
+    /// Llegó el frame miniatura (poster 9:16) y el recorte de un candidato.
+    CandidatePoster(usize, iced::widget::image::Handle, render::CropRect),
     /// Reproducir o detener el preview en vivo (sin subtítulos) de un candidato.
     TogglePreview(usize),
     /// Frame en vivo del preview que se está reproduciendo.
@@ -144,6 +148,14 @@ pub enum Message {
     PreviewEnded(usize),
     /// Copiar al portapapeles toda la transcripción perteneciente a un candidato.
     CopyCandidateTranscript(usize),
+    /// Abrir la edición manual del título quemado arriba del reel para un candidato.
+    StartEditCandidateTitle(usize),
+    /// Texto borrador mientras se edita el título de un candidato.
+    CandidateTitleChanged(String),
+    /// Confirmar el nuevo título del candidato en edición.
+    SaveCandidateTitle,
+    /// Descartar la edición en curso del título de un candidato.
+    CancelEditCandidateTitle,
     /// Renderizar los candidatos elegidos.
     Generate,
     BackToCandidates,
@@ -157,6 +169,8 @@ pub enum Message {
     ChatGptRefreshed(Option<chatgpt::Session>),
     ToggleUseChatGpt(bool),
     ToggleSelector,
+    /// Elegir el preset de estilo de subtítulos (por defecto `CaptionPreset::Default`).
+    SelectCaptionPreset(CaptionPreset),
     /// Frame de animación mientras el switch de ChatGPT transiciona.
     AnimationTick(iced::time::Instant),
     StartEditKey,
@@ -250,6 +264,10 @@ pub struct State {
     preview_task: Option<iced::task::Handle>,
     /// Índice del último candidato cuya transcripción se copió al portapapeles.
     pub copied_candidate: Option<usize>,
+    /// Índice del candidato cuyo título se está editando manualmente ahora mismo.
+    pub editing_candidate_title: Option<usize>,
+    /// Borrador en curso del título del candidato en edición.
+    pub candidate_title_input: String,
     /// Cola de segmentos enviados al render actual.
     pub render_queue: Vec<Segment>,
     /// Clips de la corrida terminada.
@@ -264,6 +282,8 @@ pub struct State {
     chatgpt_session: Option<chatgpt::Session>,
     /// Si se usa ChatGPT para proponer candidatos. Opcional.
     pub use_chatgpt: bool,
+    /// Preset de estilo de subtítulos activo (por defecto `CaptionPreset::Default`).
+    pub caption_preset: CaptionPreset,
     /// Posición animada del switch de ChatGPT (`0.0` = apagado, `1.0` = prendido).
     pub use_chatgpt_progress: f32,
     use_chatgpt_anim: Option<(f32, f32, iced::time::Instant)>,
@@ -704,6 +724,7 @@ pub fn update(state: &mut State, message: Message) -> Task<Message> {
                         .map(|segment| Candidate {
                             segment: segment.clone(),
                             selected: true,
+                            crop: None,
                             poster: None,
                             live_frame: None,
                         })
@@ -727,11 +748,11 @@ pub fn update(state: &mut State, message: Message) -> Task<Message> {
                         (&state.source, &state.ffmpeg)
                     {
                         let ffmpeg = PathBuf::from(path);
-                        let source_path = source.path.clone();
+                        let source = source.clone();
                         let (sender, receiver) = iced::futures::channel::mpsc::unbounded();
                         return Task::batch([
                             Task::perform(
-                                extract_candidate_posters(ffmpeg, source_path, segments, sender),
+                                extract_candidate_posters(ffmpeg, source, segments, sender),
                                 |_| Message::PreviewEnded(usize::MAX),
                             ),
                             Task::stream(receiver),
@@ -786,9 +807,10 @@ pub fn update(state: &mut State, message: Message) -> Task<Message> {
             state.status = selection_status(state);
             Task::none()
         }
-        Message::CandidatePoster(index, handle) => {
+        Message::CandidatePoster(index, handle, crop) => {
             if let Some(candidate) = state.candidates.get_mut(index) {
                 candidate.poster = Some(handle);
+                candidate.crop = Some(crop);
             }
             Task::none()
         }
@@ -807,12 +829,13 @@ pub fn update(state: &mut State, message: Message) -> Task<Message> {
             let ffmpeg = PathBuf::from(path);
             let source_path = source.path.clone();
             let segment = candidate.segment.clone();
+            let crop = candidate.crop.unwrap_or(source.crop);
             state.playing_candidate = Some(index);
 
             let (sender, receiver) = iced::futures::channel::mpsc::unbounded();
             let task = Task::batch([
                 Task::perform(
-                    stream_candidate_preview(ffmpeg, source_path, segment, index, sender),
+                    stream_candidate_preview(ffmpeg, source_path, segment, crop, index, sender),
                     move |()| Message::PreviewEnded(index),
                 ),
                 Task::stream(receiver),
@@ -848,7 +871,32 @@ pub fn update(state: &mut State, message: Message) -> Task<Message> {
                 format!("Transcripción copiada al portapapeles ({word_count} palabras).");
             iced::clipboard::write(transcript)
         }
+        Message::StartEditCandidateTitle(index) => {
+            commit_candidate_title_edit(state);
+            let Some(candidate) = state.candidates.get(index) else {
+                return Task::none();
+            };
+            state.editing_candidate_title = Some(index);
+            state.candidate_title_input = candidate.segment.title.clone();
+            iced::widget::operation::focus(iced::widget::Id::new(CANDIDATE_TITLE_INPUT_ID))
+        }
+        Message::CandidateTitleChanged(value) => {
+            if state.editing_candidate_title.is_some() {
+                state.candidate_title_input = value;
+            }
+            Task::none()
+        }
+        Message::SaveCandidateTitle => {
+            commit_candidate_title_edit(state);
+            Task::none()
+        }
+        Message::CancelEditCandidateTitle => {
+            state.editing_candidate_title = None;
+            state.candidate_title_input.clear();
+            Task::none()
+        }
         Message::Generate => {
+            commit_candidate_title_edit(state);
             stop_preview(state);
             if !state.can_generate() {
                 state.status = "Elegí al menos un candidato para generar.".to_string();
@@ -885,10 +933,11 @@ pub fn update(state: &mut State, message: Message) -> Task<Message> {
             state.status = format!("Renderizando {} clip(s)…", chosen.len());
             state.clips.clear();
 
+            let style = state.caption_preset.style();
             let (sender, receiver) = iced::futures::channel::mpsc::unbounded();
             Task::batch([
                 Task::perform(
-                    run_render(source.path, ffmpeg, prepared, chosen, sender),
+                    run_render(source.path, ffmpeg, prepared, chosen, style, sender),
                     Message::RenderDone,
                 ),
                 Task::stream(receiver).map(Message::PipelineProgress),
@@ -984,6 +1033,11 @@ pub fn update(state: &mut State, message: Message) -> Task<Message> {
                 state.status =
                     "Conectá ChatGPT en Configuración para usarlo como selector.".to_string();
             }
+            Task::none()
+        }
+        Message::SelectCaptionPreset(preset) => {
+            state.caption_preset = preset;
+            state.status = format!("Estilo de subtítulos: {}.", preset.name());
             Task::none()
         }
         Message::AnimationTick(now) => {
@@ -1090,8 +1144,26 @@ fn reset_analysis(state: &mut State) {
 fn reset_candidates(state: &mut State) {
     stop_preview(state);
     state.copied_candidate = None;
+    state.editing_candidate_title = None;
+    state.candidate_title_input.clear();
     state.candidates.clear();
     state.progress = None;
+}
+
+fn commit_candidate_title_edit(state: &mut State) {
+    let Some(index) = state.editing_candidate_title.take() else {
+        return;
+    };
+    let trimmed = state.candidate_title_input.trim().to_string();
+    state.candidate_title_input.clear();
+    if let Some(candidate) = state.candidates.get_mut(index) {
+        candidate.segment.title = trimmed.clone();
+    }
+    if let Some(prepared) = &mut state.prepared
+        && let Some(seg) = prepared.candidates.get_mut(index)
+    {
+        seg.title = trimmed;
+    }
 }
 
 fn stop_preview(state: &mut State) {
@@ -1327,13 +1399,14 @@ pub async fn run_render(
     ffmpeg: PathBuf,
     prepared: Prepared,
     chosen: Vec<Segment>,
+    style: CaptionStyle,
     progress: iced::futures::channel::mpsc::UnboundedSender<Progress>,
 ) -> Result<RunMetadata, String> {
     let out_dir = paths::run_dir(unix_now_secs());
     let selector = prepared.selector.clone();
     pipeline::render_selected(
         &ffmpeg,
-        &CaptionStyle::default(),
+        &style,
         &source,
         &out_dir,
         &prepared,
@@ -1356,7 +1429,9 @@ pub async fn open_dir(dir: PathBuf) -> Result<(), String> {
             .arg(&dir)
             .status()
             .map_err(|err| format!("no se pudo ejecutar {}: {err}", open_command()))?;
-        if status.success() {
+        // En Windows `explorer.exe <carpeta>` devuelve código de salida 1 aun
+        // cuando abre la ventana bien (delega en la instancia activa del shell).
+        if status.success() || cfg!(windows) {
             Ok(())
         } else {
             Err(format!("el abridor terminó con {status}"))
@@ -1381,28 +1456,32 @@ fn open_command() -> &'static str {
     "xdg-open"
 }
 
-/// Extrae en segundo plano un frame miniatura (`PREVIEW_W × PREVIEW_H` RGBA,
-/// sin subtítulos) para cada candidato y lo envía a la UI a medida que sale.
+/// Extrae en segundo plano un frame miniatura vertical 9:16 (`PREVIEW_W × PREVIEW_H`
+/// RGBA, sin subtítulos, centrado en la cara detectada o en el cuadro) para cada
+/// candidato y lo envía a la UI a medida que sale.
 async fn extract_candidate_posters(
     ffmpeg: PathBuf,
-    source: PathBuf,
+    source: SourceInfo,
     segments: Vec<Segment>,
     sender: iced::futures::channel::mpsc::UnboundedSender<Message>,
 ) {
     for (index, segment) in segments.into_iter().enumerate() {
         let ffmpeg = ffmpeg.clone();
-        let source = source.clone();
+        let source_path = source.path.clone();
+        let src_w = source.width;
+        let src_h = source.height;
         let dur_ms = segment.end_ms.saturating_sub(segment.start_ms);
         let probe_ms = segment.start_ms + (dur_ms / 4).min(1_500);
-        let frame =
-            tokio::task::spawn_blocking(move || extract_poster_rgba(&ffmpeg, &source, probe_ms))
-                .await
-                .ok()
-                .flatten();
-        if let Some(rgba) = frame {
+        let extracted = tokio::task::spawn_blocking(move || {
+            extract_poster_rgba(&ffmpeg, &source_path, src_w, src_h, probe_ms)
+        })
+        .await
+        .ok()
+        .flatten();
+        if let Some((rgba, crop)) = extracted {
             let handle = iced::widget::image::Handle::from_rgba(PREVIEW_W, PREVIEW_H, rgba);
             if sender
-                .unbounded_send(Message::CandidatePoster(index, handle))
+                .unbounded_send(Message::CandidatePoster(index, handle, crop))
                 .is_err()
             {
                 break;
@@ -1411,12 +1490,19 @@ async fn extract_candidate_posters(
     }
 }
 
-fn extract_poster_rgba(ffmpeg: &Path, source: &Path, at_ms: u64) -> Option<Vec<u8>> {
-    let expected = (PREVIEW_W as usize) * (PREVIEW_H as usize) * 4;
-    let vf = format!(
-        "scale={PREVIEW_W}:{PREVIEW_H}:force_original_aspect_ratio=decrease,\
-         pad={PREVIEW_W}:{PREVIEW_H}:(ow-iw)/2:(oh-ih)/2"
-    );
+fn extract_poster_rgba(
+    ffmpeg: &Path,
+    source: &Path,
+    src_w: u32,
+    src_h: u32,
+    at_ms: u64,
+) -> Option<(Vec<u8>, render::CropRect)> {
+    let scale =
+        (PREVIEW_W as f64 / src_w.max(1) as f64).max(PREVIEW_H as f64 / src_h.max(1) as f64);
+    let frame_w = render::even_size((src_w as f64 * scale).round() as u32).max(PREVIEW_W);
+    let frame_h = render::even_size((src_h as f64 * scale).round() as u32).max(PREVIEW_H);
+    let expected = (frame_w as usize) * (frame_h as usize) * 3;
+    let vf = format!("scale={frame_w}:{frame_h}");
     let mut cmd = std::process::Command::new(ffmpeg);
     cmd.args([
         "-hide_banner",
@@ -1435,7 +1521,7 @@ fn extract_poster_rgba(ffmpeg: &Path, source: &Path, at_ms: u64) -> Option<Vec<u
         "-f",
         "rawvideo",
         "-pix_fmt",
-        "rgba",
+        "rgb24",
         "-",
     ]);
     #[cfg(windows)]
@@ -1445,14 +1531,60 @@ fn extract_poster_rgba(ffmpeg: &Path, source: &Path, at_ms: u64) -> Option<Vec<u
     }
     let out = cmd.output().ok()?;
     if out.status.success() && out.stdout.len() >= expected {
-        Some(out.stdout[..expected].to_vec())
+        Some(crop_poster_frame(
+            &out.stdout[..expected],
+            frame_w,
+            frame_h,
+            src_w,
+            src_h,
+        ))
     } else {
         None
     }
 }
 
-/// Reproduce un segmento crudo (sin subtítulos) dentro del cuadro de preview:
-/// streamea frames RGBA a 12 fps desde `ffmpeg` y reproduce el audio en paralelo.
+/// Recorta una miniatura vertical 9:16 (`PREVIEW_W × PREVIEW_H` RGBA) a partir
+/// de un frame `rgb24` escalado (`frame_w × frame_h`), centrando el recorte en
+/// la cara dominante detectada por YuNet (o en el centro del cuadro si no hay).
+fn crop_poster_frame(
+    rgb24: &[u8],
+    frame_w: u32,
+    frame_h: u32,
+    src_w: u32,
+    src_h: u32,
+) -> (Vec<u8>, render::CropRect) {
+    let face_x = crate::face::detect_faces(rgb24, frame_w, frame_h)
+        .ok()
+        .and_then(|faces| crate::face::dominant_face_x(&faces, None, frame_w));
+
+    let (crop, x0) = if let Some(fx) = face_x {
+        let src_cx = fx * (src_w as f64 / frame_w.max(1) as f64);
+        let crop = render::crop_around_x(src_w, src_h, src_cx);
+        let desired_x = fx.round() as i64 - (PREVIEW_W as i64 / 2);
+        let max_x = frame_w.saturating_sub(PREVIEW_W) as i64;
+        (crop, desired_x.clamp(0, max_x) as usize)
+    } else {
+        let crop = render::centered_crop(src_w, src_h);
+        (crop, (frame_w.saturating_sub(PREVIEW_W) / 2) as usize)
+    };
+    let y0 = (frame_h.saturating_sub(PREVIEW_H) / 2) as usize;
+
+    let mut rgba = Vec::with_capacity((PREVIEW_W as usize) * (PREVIEW_H as usize) * 4);
+    let stride = (frame_w as usize) * 3;
+    for row in 0..(PREVIEW_H as usize) {
+        let row_start = (y0 + row) * stride + x0 * 3;
+        for col in 0..(PREVIEW_W as usize) {
+            let px = row_start + col * 3;
+            rgba.extend_from_slice(&[rgb24[px], rgb24[px + 1], rgb24[px + 2], 255]);
+        }
+    }
+    (rgba, crop)
+}
+
+/// Reproduce un segmento crudo en formato vertical 9:16 (sin subtítulos) dentro
+/// del cuadro de preview: extrae el audio exacto `[start_ms, end_ms]` con
+/// `ffmpeg` (seek exacto a nivel de muestra, sin correrse al keyframe anterior)
+/// y streamea frames RGBA a 12 fps sincronizados con el reloj de reproducción.
 ///
 /// Tanto el proceso de video como el de audio usan `kill_on_drop(true)`, así al
 /// abortar la `Task` (pausa, cambio de candidato o inicio de render) ambos
@@ -1461,6 +1593,7 @@ async fn stream_candidate_preview(
     ffmpeg: PathBuf,
     source: PathBuf,
     segment: Segment,
+    crop: render::CropRect,
     index: usize,
     sender: iced::futures::channel::mpsc::UnboundedSender<Message>,
 ) {
@@ -1468,31 +1601,38 @@ async fn stream_candidate_preview(
     use tokio::io::AsyncReadExt;
 
     let start_secs = segment.start_ms as f64 / 1000.0;
-    let dur_secs = (segment.end_ms.saturating_sub(segment.start_ms).max(500) as f64 / 1000.0)
-        .min(PREVIEW_MAX_SECS);
-
-    // Audio en segundo plano: en macOS extraemos un WAV liviano y lo pasamos a
-    // `afplay`; si hay `ffplay` al lado de `ffmpeg`, también sirve en cualquier SO.
-    let _audio_guard = spawn_preview_audio(&ffmpeg, &source, start_secs, dur_secs).await;
+    let dur_secs = segment.end_ms.saturating_sub(segment.start_ms).max(500) as f64 / 1000.0;
 
     let vf = format!(
-        "fps=12,scale={PREVIEW_W}:{PREVIEW_H}:force_original_aspect_ratio=decrease,\
-         pad={PREVIEW_W}:{PREVIEW_H}:(ow-iw)/2:(oh-ih)/2"
+        "fps={PREVIEW_FPS},{},scale={PREVIEW_W}:{PREVIEW_H}:force_original_aspect_ratio=increase,\
+         crop={PREVIEW_W}:{PREVIEW_H}",
+        crop.filter()
     );
+    // Sin `-re` en la entrada: con `-re` ffmpeg decodificaba a 1x los segundos
+    // descartados entre el keyframe anterior y `start_secs`, congelando el inicio.
+    // Además `-ss` va antes de `-i` y `-t` después de `-i` (igual que `render_args`)
+    // para que el corte coincida exactamente con `[start_ms, end_ms]`.
     let mut cmd = tokio::process::Command::new(&ffmpeg);
     cmd.args([
         "-hide_banner",
         "-loglevel",
         "error",
-        "-re",
         "-ss",
         &format!("{start_secs:.3}"),
-        "-t",
-        &format!("{dur_secs:.3}"),
         "-i",
     ])
     .arg(&source)
-    .args(["-vf", &vf, "-f", "rawvideo", "-pix_fmt", "rgba", "-"])
+    .args([
+        "-t",
+        &format!("{dur_secs:.3}"),
+        "-vf",
+        &vf,
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "rgba",
+        "-",
+    ])
     .stdin(Stdio::null())
     .stdout(Stdio::piped())
     .stderr(Stdio::null())
@@ -1511,32 +1651,128 @@ async fn stream_candidate_preview(
 
     let frame_bytes = (PREVIEW_W as usize) * (PREVIEW_H as usize) * 4;
     let mut buf = vec![0u8; frame_bytes];
+
+    // Extraemos el WAV exacto en paralelo con el seek al primer frame de video,
+    // para que audio y video arranquen juntos en `segment.start_ms`.
+    let (wav_ready, first_frame) = tokio::join!(
+        extract_preview_wav(&ffmpeg, &source, start_secs, dur_secs),
+        stdout.read_exact(&mut buf)
+    );
+    if first_frame.is_err() {
+        return;
+    }
+
+    let mut audio_guard = wav_ready.and_then(|(temp, wav)| play_preview_wav(&ffmpeg, temp, &wav));
+    let start_instant = tokio::time::Instant::now();
+
+    let first_handle = iced::widget::image::Handle::from_rgba(PREVIEW_W, PREVIEW_H, buf.clone());
+    if sender
+        .unbounded_send(Message::PreviewFrame(index, first_handle))
+        .is_err()
+    {
+        return;
+    }
+
+    let mut frame_idx = 1u64;
     while stdout.read_exact(&mut buf).await.is_ok() {
+        let target =
+            start_instant + std::time::Duration::from_secs_f64(frame_idx as f64 / PREVIEW_FPS);
+        tokio::time::sleep_until(target).await;
         let handle = iced::widget::image::Handle::from_rgba(PREVIEW_W, PREVIEW_H, buf.clone());
         if sender
             .unbounded_send(Message::PreviewFrame(index, handle))
             .is_err()
         {
-            break;
+            return;
         }
+        frame_idx += 1;
     }
     let _ = child.wait().await;
+    if let Some(guard) = &mut audio_guard {
+        let _ = guard._child.wait().await;
+    }
 }
 
 struct PreviewAudioGuard {
-    _temp: Option<tempfile::TempDir>,
+    _temp: tempfile::TempDir,
     _child: tokio::process::Child,
 }
 
-async fn spawn_preview_audio(
+/// Extrae con `ffmpeg` un WAV temporal con el audio exacto de `[start_secs, start_secs + dur_secs]`.
+///
+/// Pasar el MP4 directo a `ffplay -ss` hacía seek al keyframe de video anterior
+/// (hasta ~5 s antes de `start_ms`), reproduciendo frases fuera de la transcripción
+/// del candidato. Al transcodificar a PCM WAV con `-ss` antes de `-i` y `-t`
+/// después de `-i`, `ffmpeg` descarta las muestras previas al milisegundo exacto.
+async fn extract_preview_wav(
     ffmpeg: &Path,
     source: &Path,
     start_secs: f64,
     dur_secs: f64,
+) -> Option<(tempfile::TempDir, PathBuf)> {
+    use std::process::Stdio;
+
+    let temp = tempfile::tempdir().ok()?;
+    let wav = temp.path().join("preview.wav");
+    let mut cmd = tokio::process::Command::new(ffmpeg);
+    cmd.args([
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-ss",
+        &format!("{start_secs:.3}"),
+        "-i",
+    ])
+    .arg(source)
+    .args([
+        "-t",
+        &format!("{dur_secs:.3}"),
+        "-vn",
+        "-ac",
+        "1",
+        "-ar",
+        "22050",
+    ])
+    .arg(&wav)
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(Stdio::null())
+    .kill_on_drop(true);
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(0x0800_0000);
+    }
+    let status = cmd.status().await.ok()?;
+    status.success().then_some((temp, wav))
+}
+
+fn play_preview_wav(
+    ffmpeg: &Path,
+    temp: tempfile::TempDir,
+    wav: &Path,
 ) -> Option<PreviewAudioGuard> {
     use std::process::Stdio;
 
-    // 1. Si existe `ffplay` junto a `ffmpeg` o en el PATH, reproduce directo sin archivo temporal.
+    // 1. En macOS `afplay` es nativo del sistema y reproduce el WAV al instante.
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(child) = tokio::process::Command::new("afplay")
+            .arg(wav)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+        {
+            return Some(PreviewAudioGuard {
+                _temp: temp,
+                _child: child,
+            });
+        }
+    }
+
+    // 2. En Windows/Linux (o fallback en macOS): `ffplay` sobre el WAV ya recortado.
     let ffplay_sibling = ffmpeg
         .parent()
         .map(|dir| dir.join(paths::exe_name("ffplay")))
@@ -1544,18 +1780,8 @@ async fn spawn_preview_audio(
     let ffplay_bin = ffplay_sibling.unwrap_or_else(|| PathBuf::from(paths::exe_name("ffplay")));
     let mut ffplay_cmd = tokio::process::Command::new(&ffplay_bin);
     ffplay_cmd
-        .args([
-            "-nodisp",
-            "-autoexit",
-            "-loglevel",
-            "quiet",
-            "-ss",
-            &format!("{start_secs:.3}"),
-            "-t",
-            &format!("{dur_secs:.3}"),
-            "-i",
-        ])
-        .arg(source)
+        .args(["-nodisp", "-autoexit", "-loglevel", "quiet", "-i"])
+        .arg(wav)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -1564,60 +1790,11 @@ async fn spawn_preview_audio(
     {
         ffplay_cmd.creation_flags(0x0800_0000);
     }
-    if let Ok(child) = ffplay_cmd.spawn() {
-        return Some(PreviewAudioGuard {
-            _temp: None,
-            _child: child,
-        });
-    }
-
-    // 2. Fallback nativo en macOS: extraer WAV rápido y reproducir con `afplay`.
-    #[cfg(target_os = "macos")]
-    {
-        let temp = tempfile::tempdir().ok()?;
-        let wav = temp.path().join("preview.wav");
-        let status = tokio::process::Command::new(ffmpeg)
-            .args([
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-y",
-                "-ss",
-                &format!("{start_secs:.3}"),
-                "-t",
-                &format!("{dur_secs:.3}"),
-                "-i",
-            ])
-            .arg(source)
-            .args(["-vn", "-ac", "1", "-ar", "22050"])
-            .arg(&wav)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .await
-            .ok()?;
-        if !status.success() {
-            return None;
-        }
-        let child = tokio::process::Command::new("afplay")
-            .arg(&wav)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
-            .ok()?;
-        Some(PreviewAudioGuard {
-            _temp: Some(temp),
-            _child: child,
-        })
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    {
-        None
-    }
+    let child = ffplay_cmd.spawn().ok()?;
+    Some(PreviewAudioGuard {
+        _temp: temp,
+        _child: child,
+    })
 }
 
 #[cfg(test)]
@@ -1704,6 +1881,7 @@ mod tests {
             .map(|segment| Candidate {
                 segment,
                 selected: true,
+                crop: None,
                 poster: None,
                 live_frame: None,
             })
@@ -2284,5 +2462,57 @@ mod tests {
         assert_eq!(state.screen, Screen::Candidates);
         assert_eq!(state.active_step(), Step::Render);
         assert_eq!(state.render_error.as_deref(), Some("sin espacio"));
+    }
+
+    #[test]
+    fn preview_is_vertical_9_16_and_crops_poster_to_exact_rgba_size() {
+        assert_eq!(PREVIEW_W * 16, PREVIEW_H * 9);
+        let frame_w = 398u32;
+        let frame_h = PREVIEW_H;
+        let rgb24 = vec![42u8; (frame_w as usize) * (frame_h as usize) * 3];
+        let (rgba, crop) = crop_poster_frame(&rgb24, frame_w, frame_h, 1920, 1080);
+        assert_eq!(rgba.len(), (PREVIEW_W as usize) * (PREVIEW_H as usize) * 4);
+        assert_eq!(crop, render::centered_crop(1920, 1080));
+    }
+
+    #[test]
+    fn candidate_title_can_be_edited_cancelled_or_autocommitted_on_generate() {
+        let mut state = state_with_candidates();
+
+        // 1. Editar y guardar actualiza tanto el candidato como `prepared`.
+        send(&mut state, Message::StartEditCandidateTitle(0));
+        assert_eq!(state.editing_candidate_title, Some(0));
+        assert_eq!(state.candidate_title_input, "Uno");
+        send(
+            &mut state,
+            Message::CandidateTitleChanged("  Nuevo gancho viral  ".into()),
+        );
+        send(&mut state, Message::SaveCandidateTitle);
+        assert_eq!(state.editing_candidate_title, None);
+        assert_eq!(state.candidates[0].segment.title, "Nuevo gancho viral");
+        assert_eq!(
+            state.prepared.as_ref().unwrap().candidates[0].title,
+            "Nuevo gancho viral"
+        );
+
+        // 2. Cancelar conserva el título anterior.
+        send(&mut state, Message::StartEditCandidateTitle(0));
+        send(
+            &mut state,
+            Message::CandidateTitleChanged("Descartado".into()),
+        );
+        send(&mut state, Message::CancelEditCandidateTitle);
+        assert_eq!(state.editing_candidate_title, None);
+        assert_eq!(state.candidates[0].segment.title, "Nuevo gancho viral");
+
+        // 3. Tocar `Generate` con el input abierto persiste el borrador antes de renderizar.
+        send(&mut state, Message::StartEditCandidateTitle(1));
+        send(
+            &mut state,
+            Message::CandidateTitleChanged("Título directo al render".into()),
+        );
+        send(&mut state, Message::Generate);
+        assert_eq!(state.editing_candidate_title, None);
+        assert_eq!(state.render_queue[1].title, "Título directo al render");
     }
 }

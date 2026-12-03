@@ -154,9 +154,10 @@ fn probe_media(ffmpeg: &Path, file: &Path) -> VideoInfo {
         .unwrap_or_else(|| panic!("no se pudo parsear la metadata de {file:?}:\n{log}"))
 }
 
-/// Cuenta píxeles claros en un frame. Sobre una fuente negra, eso es
-/// exactamente "hay subtítulos dibujados".
-fn bright_pixels(ffmpeg: &Path, file: &Path, at: &str) -> usize {
+/// Cuenta píxeles claros en `(mitad_superior, mitad_inferior)` de un frame
+/// `1080×1920`. Sobre una fuente negra permite verificar por separado el título
+/// superior (`Hook`) y los subtítulos inferiores (`Default`).
+fn bright_pixels_by_half(ffmpeg: &Path, file: &Path, at: &str) -> (usize, usize) {
     let out = Command::new(ffmpeg)
         .args(["-hide_banner", "-loglevel", "error", "-ss", at, "-i"])
         .arg(file)
@@ -164,10 +165,27 @@ fn bright_pixels(ffmpeg: &Path, file: &Path, at: &str) -> usize {
         .output()
         .expect("extraer frame");
     assert!(out.status.success(), "no se pudo extraer el frame");
-    out.stdout
-        .chunks_exact(3)
-        .filter(|pixel| pixel[0] > 40 || pixel[1] > 40 || pixel[2] > 40)
-        .count()
+    let total_pixels = out.stdout.len() / 3;
+    let mid_pixel = total_pixels / 2;
+    let mut top = 0usize;
+    let mut bottom = 0usize;
+    for (idx, pixel) in out.stdout.chunks_exact(3).enumerate() {
+        if pixel[0] > 40 || pixel[1] > 40 || pixel[2] > 40 {
+            if idx < mid_pixel {
+                top += 1;
+            } else {
+                bottom += 1;
+            }
+        }
+    }
+    (top, bottom)
+}
+
+/// Cuenta píxeles claros en un frame. Sobre una fuente negra, eso es
+/// exactamente "hay subtítulos dibujados".
+fn bright_pixels(ffmpeg: &Path, file: &Path, at: &str) -> usize {
+    let (top, bottom) = bright_pixels_by_half(ffmpeg, file, at);
+    top + bottom
 }
 
 #[test]
@@ -602,7 +620,7 @@ fn subtitles_are_actually_visible_in_the_output() {
     let segment = Segment {
         start_ms: 0,
         end_ms: 2_000,
-        title: "Visible".into(),
+        title: "Titulo arriba del reel".into(),
         reason: "test".into(),
     };
     let words = vec![Word {
@@ -623,27 +641,35 @@ fn subtitles_are_actually_visible_in_the_output() {
             style: &style,
         },
     )
-    .expect("render con subtítulos");
-    let visible = bright_pixels(&ffmpeg, &with_subs, "0.5");
+    .expect("render con subtítulos y título");
+    let (top_pixels, bottom_pixels) = bright_pixels_by_half(&ffmpeg, &with_subs, "0.5");
 
-    // Control: el mismo render sin palabras no debe tener píxeles claros.
+    // Control: sin título ni palabras, el cuadro debe seguir negro.
+    let empty_segment = Segment {
+        title: String::new(),
+        ..segment
+    };
     let without_subs = dir.join("sin-subs.mp4");
     render_clip(
         &ffmpeg,
         &RenderRequest {
             source: &src,
-            segment: &segment,
+            segment: &empty_segment,
             words: &[],
             out: &without_subs,
             style: &style,
         },
     )
-    .expect("render sin subtítulos");
+    .expect("render sin subtítulos ni título");
     let control = bright_pixels(&ffmpeg, &without_subs, "0.5");
 
     assert!(
-        visible > 200,
-        "los subtítulos no se ven: {visible} píxeles claros (control: {control})"
+        top_pixels > 200,
+        "el título superior no se ve en la mitad alta: {top_pixels} píxeles claros"
+    );
+    assert!(
+        bottom_pixels > 200,
+        "los subtítulos no se ven en la mitad baja: {bottom_pixels} píxeles claros (control: {control})"
     );
     assert!(
         control < 20,

@@ -52,7 +52,9 @@ trust your editorial judgment: a longer segment is fine if it needs the room) th
 viral vertical clips. Always start at the exact start_ms of a complete sentence/line and end \
 at the exact end_ms of a complete sentence/line; never interpolate timestamps mid-line or \
 start mid-thought. Return ONLY a JSON array of objects, no prose, no markdown: \
-[{\"start_ms\": number, \"end_ms\": number, \"title\": \"3-9 words, in the transcript's language\", \
+[{\"start_ms\": number, \"end_ms\": number, \"title\": \"3-9 word punchy on-screen hook headline \
+in the transcript's language (grounded in the segment, reframe rather than repeating opening words \
+verbatim; plain text, no quotes, hashtags, or emojis)\", \
 \"reason\": \"one short sentence\"}]. Times must be within the transcript bounds and non-overlapping.";
 
 /// A phrase (usually a sentence) with its time span.
@@ -235,11 +237,13 @@ fn sample_evenly(items: Vec<Segment>, max: usize) -> Vec<Segment> {
 }
 
 fn truncate_title(text: &str) -> String {
-    if text.chars().count() > 60 {
-        text.chars().take(60).collect()
-    } else {
-        text.to_string()
-    }
+    crate::subtitle::sanitize_hook_title(text).unwrap_or_else(|| {
+        if text.chars().count() > 60 {
+            text.chars().take(60).collect()
+        } else {
+            text.to_string()
+        }
+    })
 }
 
 /// Trozo de transcript con sus tiempos absolutos, para mandar de a uno al LLM.
