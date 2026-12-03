@@ -8,13 +8,16 @@
 //! renderizar los elegidos → lista de clips.
 
 use crate::chatgpt::{self, Account};
-use crate::config::{self, SecretId, SecretStore};
+use crate::config::{self, ReelDuration, SecretId, SecretStore};
 use crate::ffmpeg;
 use crate::model::{Clip, JobStatus, Segment, Word};
 use crate::paths;
 use crate::pipeline::{self, Pipeline, Prepared, Progress, RunMetadata, Selection};
 use crate::render;
-use crate::subtitle::{CaptionPreset, CaptionStyle};
+use crate::subtitle::{
+    CaptionPreset, CaptionStyle, TITLE_FONT_SIZE_DEFAULT, TITLE_FONT_SIZE_MAX, TITLE_FONT_SIZE_MIN,
+    TitlePosition,
+};
 use crate::transcribe::AssemblyAi;
 use iced::Task;
 use std::path::{Path, PathBuf};
@@ -22,6 +25,12 @@ use std::path::{Path, PathBuf};
 /// Dimensiones del cuadro de preview 9:16 vertical (sin subtítulos) en la lista de candidatos.
 pub const PREVIEW_W: u32 = 126;
 pub const PREVIEW_H: u32 = 224;
+/// Dimensiones lógicas (escala exacta 1:4 de 1080×1920) de la preview en el editor de estilo.
+pub const STYLE_PREVIEW_W: u32 = 270;
+pub const STYLE_PREVIEW_H: u32 = 480;
+/// Resolución RGBA 2x Retina del cuadro extraído para la preview del editor de estilo.
+const STYLE_PREVIEW_IMG_W: u32 = 540;
+const STYLE_PREVIEW_IMG_H: u32 = 960;
 /// ID del `text_input` para enfocar el título del candidato al tocar el lápiz.
 pub const CANDIDATE_TITLE_INPUT_ID: &str = "candidate-title-input";
 /// FPS del preview en vivo de un candidato.
@@ -169,8 +178,26 @@ pub enum Message {
     ChatGptRefreshed(Option<chatgpt::Session>),
     ToggleUseChatGpt(bool),
     ToggleSelector,
+    /// Elegir el rango de duración objetivo de los reels en Configuración.
+    SelectReelDuration(ReelDuration),
+    SettingsLoaded(config::Settings),
+    SettingsSaved(Result<(), String>),
     /// Elegir el preset de estilo de subtítulos (por defecto `CaptionPreset::Default`).
     SelectCaptionPreset(CaptionPreset),
+    /// Abrir la ventana de edición de estilo del reel.
+    EditReelStyle,
+    /// Cerrar la ventana de edición de estilo del reel.
+    CloseStyleEditor,
+    /// Llegó el frame vertical 9:16 en alta definición para la preview del editor de estilo.
+    StylePreviewReady(Option<iced::widget::image::Handle>),
+    /// Cambiar el tamaño del título superior en píxeles (slider).
+    TitleFontSizeChanged(u32),
+    /// Editar manualmente el valor numérico en `px` del título superior.
+    TitleFontSizeInputChanged(String),
+    /// Normalizar el campo de texto en `px` del título al confirmar.
+    CommitTitleFontSizeInput,
+    /// Elegir la posición vertical del título (`Top` o `AboveSubtitles`).
+    SelectTitlePosition(TitlePosition),
     /// Frame de animación mientras el switch de ChatGPT transiciona.
     AnimationTick(iced::time::Instant),
     StartEditKey,
@@ -282,8 +309,20 @@ pub struct State {
     chatgpt_session: Option<chatgpt::Session>,
     /// Si se usa ChatGPT para proponer candidatos. Opcional.
     pub use_chatgpt: bool,
+    /// Rango de duración objetivo elegido en Configuración (por defecto 30s a 45s).
+    pub reel_duration: ReelDuration,
     /// Preset de estilo de subtítulos activo (por defecto `CaptionPreset::Default`).
     pub caption_preset: CaptionPreset,
+    /// Tamaño del título superior en `px` para 1080×1920 (`0` = `TITLE_FONT_SIZE_DEFAULT`).
+    pub title_font_size: u32,
+    /// Texto editable del campo `px` del título en el editor de estilo.
+    pub title_font_size_input: String,
+    /// Posición vertical del título quemado (`Top` por defecto o `AboveSubtitles`).
+    pub title_position: TitlePosition,
+    /// Si está abierta la ventana modal de edición de estilo del reel.
+    pub style_editor_open: bool,
+    /// Frame vertical 9:16 nítido cacheado para la preview del editor de estilo.
+    pub style_preview_frame: Option<iced::widget::image::Handle>,
     /// Posición animada del switch de ChatGPT (`0.0` = apagado, `1.0` = prendido).
     pub use_chatgpt_progress: f32,
     use_chatgpt_anim: Option<(f32, f32, iced::time::Instant)>,
@@ -442,6 +481,51 @@ impl State {
         }
     }
 
+    /// Tamaño efectivo en `px` (sobre lienzo 1080×1920) del título superior del reel.
+    pub fn title_px(&self) -> u32 {
+        if self.title_font_size == 0 {
+            TITLE_FONT_SIZE_DEFAULT
+        } else {
+            self.title_font_size
+                .clamp(TITLE_FONT_SIZE_MIN, TITLE_FONT_SIZE_MAX)
+        }
+    }
+
+    /// [`CaptionStyle`] completo a aplicar al renderizar (preset + tamaño y posición del título).
+    pub fn reel_style(&self) -> CaptionStyle {
+        let mut style = self.caption_preset.style();
+        style.title_font_size = Some(self.title_px());
+        style.title_position = self.title_position;
+        style
+    }
+
+    /// Imagen de fondo 9:16 para la ventana de estilo (frame HD si ya cargó, o poster de candidato).
+    pub fn style_preview_image(&self) -> Option<&iced::widget::image::Handle> {
+        self.style_preview_frame
+            .as_ref()
+            .or_else(|| {
+                self.candidates
+                    .iter()
+                    .find(|c| c.selected && c.poster.is_some())
+                    .and_then(|c| c.poster.as_ref())
+            })
+            .or_else(|| self.candidates.iter().find_map(|c| c.poster.as_ref()))
+    }
+
+    /// Título de muestra para la preview del editor de estilo (usa un candidato real si tiene).
+    pub fn style_preview_sample_title(&self) -> &str {
+        self.candidates
+            .iter()
+            .find(|c| c.selected && !c.segment.title.trim().is_empty())
+            .or_else(|| {
+                self.candidates
+                    .iter()
+                    .find(|c| !c.segment.title.trim().is_empty())
+            })
+            .map(|c| c.segment.title.as_str())
+            .unwrap_or("El secreto clave del 90% hoy")
+    }
+
     /// ¿Está corriendo una tarea pesada?
     pub fn is_busy(&self) -> bool {
         matches!(
@@ -542,8 +626,24 @@ pub fn update(state: &mut State, message: Message) -> Task<Message> {
                 }),
                 Task::perform(read_key(), Message::KeyRefreshed),
                 Task::perform(read_chatgpt(), Message::ChatGptRefreshed),
+                Task::perform(read_settings(), Message::SettingsLoaded),
             ])
         }
+        Message::SettingsLoaded(settings) => {
+            state.reel_duration = settings.reel_duration;
+            state.caption_preset = settings.caption_preset;
+            state.title_font_size = settings
+                .title_font_size
+                .clamp(TITLE_FONT_SIZE_MIN, TITLE_FONT_SIZE_MAX);
+            state.title_font_size_input = state.title_px().to_string();
+            state.title_position = settings.title_position;
+            Task::none()
+        }
+        Message::SettingsSaved(Err(err)) => {
+            state.status = format!("No se pudo guardar la preferencia: {err}");
+            Task::none()
+        }
+        Message::SettingsSaved(Ok(())) => Task::none(),
         Message::KeyRefreshed(key) => {
             state.key_checked = true;
             state.has_assemblyai_key = key.is_some();
@@ -693,6 +793,7 @@ pub fn update(state: &mut State, message: Message) -> Task<Message> {
                         source.path,
                         ffmpeg,
                         use_chatgpt,
+                        state.reel_duration,
                         state
                             .assemblyai_key
                             .as_ref()
@@ -922,6 +1023,7 @@ pub fn update(state: &mut State, message: Message) -> Task<Message> {
             }
 
             state.step_override = None;
+            state.style_editor_open = false;
             state.render_error = None;
             state.render_queue = chosen.clone();
             state.screen = Screen::Working;
@@ -933,7 +1035,7 @@ pub fn update(state: &mut State, message: Message) -> Task<Message> {
             state.status = format!("Renderizando {} clip(s)…", chosen.len());
             state.clips.clear();
 
-            let style = state.caption_preset.style();
+            let style = state.reel_style();
             let (sender, receiver) = iced::futures::channel::mpsc::unbounded();
             Task::batch([
                 Task::perform(
@@ -1035,10 +1137,97 @@ pub fn update(state: &mut State, message: Message) -> Task<Message> {
             }
             Task::none()
         }
+        Message::SelectReelDuration(duration) => {
+            state.reel_duration = duration;
+            state.status = format!("Duración de reels: {}.", duration.label());
+            Task::perform(save_reel_duration(duration), Message::SettingsSaved)
+        }
         Message::SelectCaptionPreset(preset) => {
             state.caption_preset = preset;
+            let title_px = state.title_px();
+            let pos = state.title_position;
             state.status = format!("Estilo de subtítulos: {}.", preset.name());
+            Task::perform(
+                save_style_settings(preset, title_px, pos),
+                Message::SettingsSaved,
+            )
+        }
+        Message::EditReelStyle => {
+            stop_preview(state);
+            let px = state.title_px();
+            state.title_font_size = px;
+            state.title_font_size_input = px.to_string();
+            state.style_editor_open = true;
+
+            if state.style_preview_frame.is_none()
+                && let FfmpegState::Ready { path } = &state.ffmpeg
+                && let Some(source) = &state.source
+            {
+                let candidate = state
+                    .candidates
+                    .iter()
+                    .find(|c| c.selected)
+                    .or_else(|| state.candidates.first());
+                let at_ms = candidate.map_or(0, |c| {
+                    c.segment.start_ms + c.segment.end_ms.saturating_sub(c.segment.start_ms) / 3
+                });
+                let crop = candidate.and_then(|c| c.crop).unwrap_or(source.crop);
+                return Task::perform(
+                    extract_style_preview(PathBuf::from(path), source.path.clone(), at_ms, crop),
+                    Message::StylePreviewReady,
+                );
+            }
             Task::none()
+        }
+        Message::CloseStyleEditor => {
+            state.style_editor_open = false;
+            state.title_font_size_input = state.title_px().to_string();
+            Task::none()
+        }
+        Message::StylePreviewReady(handle) => {
+            if let Some(handle) = handle {
+                state.style_preview_frame = Some(handle);
+            }
+            Task::none()
+        }
+        Message::TitleFontSizeChanged(px) => {
+            let clamped = px.clamp(TITLE_FONT_SIZE_MIN, TITLE_FONT_SIZE_MAX);
+            state.title_font_size = clamped;
+            state.title_font_size_input = clamped.to_string();
+            let preset = state.caption_preset;
+            let pos = state.title_position;
+            Task::perform(
+                save_style_settings(preset, clamped, pos),
+                Message::SettingsSaved,
+            )
+        }
+        Message::TitleFontSizeInputChanged(raw) => {
+            let digits: String = raw.chars().filter(|c| c.is_ascii_digit()).take(3).collect();
+            state.title_font_size_input = digits.clone();
+            if let Ok(parsed) = digits.parse::<u32>() {
+                let clamped = parsed.clamp(TITLE_FONT_SIZE_MIN, TITLE_FONT_SIZE_MAX);
+                state.title_font_size = clamped;
+                let preset = state.caption_preset;
+                let pos = state.title_position;
+                return Task::perform(
+                    save_style_settings(preset, clamped, pos),
+                    Message::SettingsSaved,
+                );
+            }
+            Task::none()
+        }
+        Message::CommitTitleFontSizeInput => {
+            let px = state.title_px();
+            state.title_font_size = px;
+            state.title_font_size_input = px.to_string();
+            Task::none()
+        }
+        Message::SelectTitlePosition(pos) => {
+            state.title_position = pos;
+            let preset = state.caption_preset;
+            let px = state.title_px();
+            state.status = format!("Posición del título: {}.", pos.label());
+            Task::perform(save_style_settings(preset, px, pos), Message::SettingsSaved)
         }
         Message::AnimationTick(now) => {
             if let Some((from, to, start)) = state.use_chatgpt_anim {
@@ -1143,6 +1332,8 @@ fn reset_analysis(state: &mut State) {
 
 fn reset_candidates(state: &mut State) {
     stop_preview(state);
+    state.style_editor_open = false;
+    state.style_preview_frame = None;
     state.copied_candidate = None;
     state.editing_candidate_title = None;
     state.candidate_title_input.clear();
@@ -1235,6 +1426,41 @@ pub async fn read_chatgpt() -> Option<chatgpt::Session> {
         .await
         .ok()
         .flatten()
+}
+
+/// Lee las preferencias no sensibles del usuario desde disco.
+pub async fn read_settings() -> config::Settings {
+    tokio::task::spawn_blocking(config::load_settings)
+        .await
+        .unwrap_or_default()
+}
+
+/// Persiste el rango de duración elegido en `settings.json`.
+pub async fn save_reel_duration(duration: ReelDuration) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || {
+        let mut settings = config::load_settings();
+        settings.reel_duration = duration;
+        config::save_settings(&settings).map_err(|err| err.to_string())
+    })
+    .await
+    .map_err(|err| format!("la operación se cortó: {err}"))?
+}
+
+/// Persiste el estilo de subtítulos, el tamaño y la posición del título en `settings.json`.
+pub async fn save_style_settings(
+    preset: CaptionPreset,
+    title_font_size: u32,
+    title_position: TitlePosition,
+) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || {
+        let mut settings = config::load_settings();
+        settings.caption_preset = preset;
+        settings.title_font_size = title_font_size;
+        settings.title_position = title_position;
+        config::save_settings(&settings).map_err(|err| err.to_string())
+    })
+    .await
+    .map_err(|err| format!("la operación se cortó: {err}"))?
 }
 
 /// Corre el flujo de "Sign in with ChatGPT".
@@ -1365,10 +1591,12 @@ fn unix_now_secs() -> u64 {
 }
 
 /// Fase 1: transcribe y propone candidatos con la selección configurada.
+#[allow(clippy::too_many_arguments)]
 pub async fn run_prepare(
     source: PathBuf,
     ffmpeg: PathBuf,
     use_chatgpt: bool,
+    reel_duration: ReelDuration,
     key: Option<String>,
     session: Option<chatgpt::Session>,
     progress: iced::futures::channel::mpsc::UnboundedSender<Progress>,
@@ -1377,6 +1605,7 @@ pub async fn run_prepare(
 
     let transcriber = AssemblyAi::new(key, ffmpeg.clone());
     let mut pipeline = Pipeline::new(Box::new(transcriber), ffmpeg);
+    pipeline.reel_duration = reel_duration;
     pipeline.cache_dir = Some(paths::transcript_cache_dir());
 
     if use_chatgpt {
@@ -1488,6 +1717,61 @@ async fn extract_candidate_posters(
             }
         }
     }
+}
+
+async fn extract_style_preview(
+    ffmpeg: PathBuf,
+    source: PathBuf,
+    at_ms: u64,
+    crop: render::CropRect,
+) -> Option<iced::widget::image::Handle> {
+    tokio::task::spawn_blocking(move || {
+        let vf = format!(
+            "{},scale={STYLE_PREVIEW_IMG_W}:{STYLE_PREVIEW_IMG_H}:force_original_aspect_ratio=increase,\
+             crop={STYLE_PREVIEW_IMG_W}:{STYLE_PREVIEW_IMG_H}",
+            crop.filter()
+        );
+        let expected = (STYLE_PREVIEW_IMG_W as usize) * (STYLE_PREVIEW_IMG_H as usize) * 4;
+        let mut cmd = std::process::Command::new(&ffmpeg);
+        cmd.args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-ss",
+            &format!("{:.3}", at_ms as f64 / 1000.0),
+            "-i",
+        ])
+        .arg(&source)
+        .args([
+            "-frames:v",
+            "1",
+            "-vf",
+            &vf,
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgba",
+            "-",
+        ]);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+        let out = cmd.output().ok()?;
+        if out.status.success() && out.stdout.len() >= expected {
+            Some(iced::widget::image::Handle::from_rgba(
+                STYLE_PREVIEW_IMG_W,
+                STYLE_PREVIEW_IMG_H,
+                out.stdout[..expected].to_vec(),
+            ))
+        } else {
+            None
+        }
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 fn extract_poster_rgba(
@@ -2514,5 +2798,75 @@ mod tests {
         send(&mut state, Message::Generate);
         assert_eq!(state.editing_candidate_title, None);
         assert_eq!(state.render_queue[1].title, "Título directo al render");
+    }
+
+    #[test]
+    fn reel_duration_defaults_to_30_45s_and_updates_from_settings() {
+        let mut state = ready_state();
+        assert_eq!(state.reel_duration, ReelDuration::Medium);
+        assert_eq!(state.reel_duration.label(), "30s a 45s");
+
+        send(&mut state, Message::SelectReelDuration(ReelDuration::Short));
+        assert_eq!(state.reel_duration, ReelDuration::Short);
+        assert!(state.status.contains("7s a 45s"));
+
+        send(
+            &mut state,
+            Message::SettingsLoaded(config::Settings {
+                reel_duration: ReelDuration::Long,
+                ..config::Settings::default()
+            }),
+        );
+        assert_eq!(state.reel_duration, ReelDuration::Long);
+        assert_eq!(state.reel_duration.label(), "30s a 1 minuto 30s");
+    }
+
+    #[test]
+    fn style_editor_updates_caption_preset_and_title_font_size_px() {
+        let mut state = state_with_candidates();
+        assert!(!state.style_editor_open);
+        assert_eq!(state.caption_preset, CaptionPreset::Default);
+        assert_eq!(state.title_px(), TITLE_FONT_SIZE_DEFAULT);
+
+        send(&mut state, Message::EditReelStyle);
+        assert!(state.style_editor_open);
+        assert_eq!(
+            state.title_font_size_input,
+            TITLE_FONT_SIZE_DEFAULT.to_string()
+        );
+
+        send(
+            &mut state,
+            Message::SelectCaptionPreset(CaptionPreset::Hormozi),
+        );
+        assert_eq!(state.caption_preset, CaptionPreset::Hormozi);
+
+        send(&mut state, Message::TitleFontSizeChanged(68));
+        assert_eq!(state.title_px(), 68);
+        assert_eq!(state.title_font_size_input, "68");
+        assert_eq!(state.reel_style().title_font_size, Some(68));
+        assert_eq!(state.reel_style().title_position, TitlePosition::Top);
+
+        send(
+            &mut state,
+            Message::SelectTitlePosition(TitlePosition::AboveSubtitles),
+        );
+        assert_eq!(state.title_position, TitlePosition::AboveSubtitles);
+        assert_eq!(
+            state.reel_style().title_position,
+            TitlePosition::AboveSubtitles
+        );
+
+        // El input acepta solo dígitos, acota al rango válido y al confirmar normaliza el texto.
+        send(
+            &mut state,
+            Message::TitleFontSizeInputChanged("150px".into()),
+        );
+        assert_eq!(state.title_px(), TITLE_FONT_SIZE_MAX);
+        send(&mut state, Message::CommitTitleFontSizeInput);
+        assert_eq!(state.title_font_size_input, TITLE_FONT_SIZE_MAX.to_string());
+
+        send(&mut state, Message::CloseStyleEditor);
+        assert!(!state.style_editor_open);
     }
 }

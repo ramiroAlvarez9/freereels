@@ -523,6 +523,7 @@ async fn pipeline_runs_end_to_end_with_a_fixture_transcriber() {
     }];
     let mut pipeline = Pipeline::new(Box::new(Fixture::new(words.clone())), &ffmpeg);
     pipeline.max_candidates = 1;
+    pipeline.reel_duration = freereels::config::ReelDuration::Short;
 
     let out_dir = dir.join("clips");
     let mut progress: Vec<Progress> = Vec::new();

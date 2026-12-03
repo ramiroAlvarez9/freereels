@@ -8,21 +8,29 @@ mod icons;
 mod theme;
 
 use freereels::app::{self, FfmpegState, Message, Screen, State, Step};
+use freereels::config::ReelDuration;
 use freereels::pipeline::Progress;
 use freereels::render;
+use freereels::subtitle::{
+    self, CaptionAnimation, CaptionPreset, CaptionStyle, FONT_THEBOLDFONT_FAMILY,
+    FONT_THEBOLDFONT_TTF, FONT_TIKTOKSANS_TTF, TITLE_FONT_SIZE_MAX, TITLE_FONT_SIZE_MIN,
+    TitlePosition,
+};
 use iced::alignment::{Horizontal, Vertical};
 use iced::widget::text::Wrapping;
 use iced::widget::{
-    Column, Row, button, column, container, image, mouse_area, pin, progress_bar, row, scrollable,
-    space, stack, text, text_input,
+    Column, Row, button, column, container, image, mouse_area, opaque, pick_list, pin,
+    progress_bar, row, scrollable, slider, space, stack, text, text_input,
 };
-use iced::{Color, Element, Length, Subscription};
+use iced::{Color, ContentFit, Element, Length, Padding, Subscription};
 
 fn main() -> iced::Result {
     iced::application(app::boot, app::update, view)
         .title("FreeReels")
         .font(theme::INTER_BYTES)
         .font(theme::JETBRAINS_MONO_BYTES)
+        .font(FONT_THEBOLDFONT_TTF)
+        .font(FONT_TIKTOKSANS_TTF)
         .default_font(theme::FONT_SANS)
         // Función libre, no closure: con un `|_|` el compilador no puede
         // generalizar el lifetime de `&State`.
@@ -73,6 +81,11 @@ fn view(state: &State) -> Element<'_, Message> {
 
     if state.show_settings_modal() {
         stack![base, settings_modal(state)]
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
+    } else if state.style_editor_open {
+        stack![base, style_editor_modal(state)]
             .width(Length::Fill)
             .height(Length::Fill)
             .into()
@@ -396,6 +409,8 @@ fn settings_modal(state: &State) -> Element<'_, Message> {
         hline(),
         setup_ffmpeg_item(state),
         hline(),
+        setup_reel_duration_item(state),
+        hline(),
         setup_chatgpt_item(state),
     ];
 
@@ -449,6 +464,607 @@ fn settings_modal(state: &State) -> Element<'_, Message> {
     } else {
         backdrop.into()
     }
+}
+
+// ---------------------------------------------------------------------------
+// Estilo del reel · Modal con preview 9:16 en vivo
+// ---------------------------------------------------------------------------
+
+fn style_editor_modal(state: &State) -> Element<'_, Message> {
+    let style = state.reel_style();
+    let title_px = state.title_px();
+
+    let header_row = row![
+        column![
+            text("Estilo del reel")
+                .size(18)
+                .font(theme::FONT_SANS_SEMIBOLD)
+                .color(theme::FG),
+            text("Ajustá cómo se ven los subtítulos y el título superior antes de generar.")
+                .size(13)
+                .color(theme::MUTED),
+        ]
+        .spacing(3)
+        .width(Length::Fill),
+        button(
+            container(icons::x_close(15.0, theme::FG_2))
+                .center_x(Length::Fill)
+                .center_y(Length::Fill),
+        )
+        .on_press(Message::CloseStyleEditor)
+        .width(28)
+        .height(28)
+        .padding(0)
+        .style(theme::icon_btn),
+    ]
+    .spacing(12)
+    .align_y(Vertical::Top);
+
+    let head = container(header_row).padding([18, 22]);
+
+    // Columna izquierda: Preview 9:16 vertical (escala exacta 1:4 de 1080×1920).
+    let preview_col = column![
+        style_preview_canvas(state, &style, title_px),
+        text("Vista previa 9:16 · lienzo 1080×1920")
+            .size(11)
+            .font(theme::FONT_MONO)
+            .color(theme::MUTED),
+    ]
+    .spacing(8)
+    .align_x(Horizontal::Center);
+
+    // Columna derecha: Edición de subtítulos + Edición de título (estilo + px).
+    let font_label = if style.font == Some(FONT_THEBOLDFONT_FAMILY) {
+        "THE BOLD FONT"
+    } else {
+        "TikTok Sans"
+    };
+    let force_uppercase = style.uppercase || style.font == Some(FONT_THEBOLDFONT_FAMILY);
+    let case_label = if force_uppercase {
+        "MAYÚSCULAS"
+    } else {
+        "Original"
+    };
+
+    let primary_col = ass_color(style.primary_color);
+    let highlight_col = ass_color(style.highlight_color);
+    let emphasis_col = ass_color(style.emphasis_color.unwrap_or(style.highlight_color));
+
+    let preset_select = pick_list(
+        &CaptionPreset::ALL[..],
+        Some(state.caption_preset),
+        Message::SelectCaptionPreset,
+    )
+    .width(Length::Fill)
+    .padding([8, 12])
+    .text_size(13)
+    .font(theme::FONT_SANS_MEDIUM)
+    .style(theme::pick_list_style)
+    .menu_style(theme::pick_list_menu_style);
+
+    let mut subtitle_meta = row![
+        style_meta_badge(font_label),
+        style_swatch_chip("Base", primary_col),
+        style_swatch_chip("Resalte", highlight_col),
+    ]
+    .spacing(8)
+    .align_y(Vertical::Center);
+
+    if let Some(box_ass) = style.word_box_color
+        && style.word_box
+    {
+        subtitle_meta = subtitle_meta.push(style_swatch_chip("Caja", ass_color(box_ass)));
+    } else if style.background {
+        subtitle_meta = subtitle_meta.push(style_meta_badge("Fondo oscuro"));
+    }
+
+    let subtitles_card = container(
+        column![
+            row![
+                text("Subtítulos")
+                    .size(14)
+                    .font(theme::FONT_SANS_SEMIBOLD)
+                    .color(theme::FG)
+                    .width(Length::Fill),
+                style_meta_badge(&format!("{} px", style.font_size)),
+            ]
+            .align_y(Vertical::Center),
+            text("Tipo de subtítulo")
+                .size(12)
+                .font(theme::FONT_SANS_MEDIUM)
+                .color(theme::FG_2),
+            preset_select,
+            text(state.caption_preset.description())
+                .size(12)
+                .color(theme::MUTED),
+            container(subtitle_meta).padding([4, 0]),
+        ]
+        .spacing(8),
+    )
+    .width(Length::Fill)
+    .padding([16, 18])
+    .style(theme::card);
+
+    let title_style_summary = container(
+        column![
+            text("Estilo heredado por el título")
+                .size(11)
+                .font(theme::FONT_SANS_SEMIBOLD)
+                .color(theme::MUTED),
+            row![
+                style_meta_badge(font_label),
+                style_meta_badge(case_label),
+                style_swatch_chip("Texto", primary_col),
+                style_swatch_chip("Énfasis", emphasis_col),
+            ]
+            .spacing(8)
+            .align_y(Vertical::Center),
+        ]
+        .spacing(7),
+    )
+    .width(Length::Fill)
+    .padding([10, 12])
+    .style(theme::reason_box);
+
+    let px_input = text_input("52", &state.title_font_size_input)
+        .on_input(Message::TitleFontSizeInputChanged)
+        .on_submit(Message::CommitTitleFontSizeInput)
+        .size(13)
+        .font(theme::FONT_MONO_MEDIUM)
+        .padding([6, 10])
+        .width(62)
+        .align_x(Horizontal::Center)
+        .style(theme::text_field(false));
+
+    let size_slider = slider(
+        TITLE_FONT_SIZE_MIN..=TITLE_FONT_SIZE_MAX,
+        title_px,
+        Message::TitleFontSizeChanged,
+    )
+    .width(Length::Fill)
+    .style(theme::slider_style);
+
+    let mut position_choices = Row::new().spacing(8).align_y(Vertical::Center);
+    for option in TitlePosition::ALL {
+        let is_selected = state.title_position == option;
+        let btn = button(
+            text(option.label())
+                .size(12)
+                .font(if is_selected {
+                    theme::FONT_SANS_SEMIBOLD
+                } else {
+                    theme::FONT_SANS_MEDIUM
+                })
+                .height(Length::Fill)
+                .align_x(Horizontal::Center)
+                .align_y(Vertical::Center),
+        )
+        .on_press(Message::SelectTitlePosition(option))
+        .height(30)
+        .padding([0, 12])
+        .style(theme::option_btn(is_selected));
+        position_choices = position_choices.push(btn);
+    }
+
+    let title_card = container(
+        column![
+            row![
+                text("Título del reel")
+                    .size(14)
+                    .font(theme::FONT_SANS_SEMIBOLD)
+                    .color(theme::FG)
+                    .width(Length::Fill),
+                style_meta_badge(&format!("{title_px} px")),
+            ]
+            .align_y(Vertical::Center),
+            text("Se muestra en el arranque del clip y destaca números y palabras clave.")
+                .size(12)
+                .color(theme::MUTED),
+            title_style_summary,
+            column![
+                text("Posición del título")
+                    .size(12)
+                    .font(theme::FONT_SANS_MEDIUM)
+                    .color(theme::FG_2),
+                position_choices,
+            ]
+            .spacing(6),
+            column![
+                row![
+                    text("Tamaño del título")
+                        .size(12)
+                        .font(theme::FONT_SANS_MEDIUM)
+                        .color(theme::FG_2)
+                        .width(Length::Fill),
+                    text(format!("{TITLE_FONT_SIZE_MIN}–{TITLE_FONT_SIZE_MAX} px"))
+                        .size(11)
+                        .font(theme::FONT_MONO)
+                        .color(theme::MUTED_2),
+                ]
+                .align_y(Vertical::Center),
+                row![
+                    size_slider,
+                    row![
+                        px_input,
+                        text("px")
+                            .size(12)
+                            .font(theme::FONT_MONO)
+                            .color(theme::MUTED),
+                    ]
+                    .spacing(6)
+                    .align_y(Vertical::Center),
+                ]
+                .spacing(14)
+                .align_y(Vertical::Center),
+            ]
+            .spacing(6),
+        ]
+        .spacing(10),
+    )
+    .width(Length::Fill)
+    .padding([16, 18])
+    .style(theme::card);
+
+    let controls_col = column![subtitles_card, title_card]
+        .spacing(14)
+        .width(Length::Fill);
+
+    let body = container(
+        row![preview_col, controls_col]
+            .spacing(22)
+            .align_y(Vertical::Top),
+    )
+    .width(Length::Fill)
+    .padding([18, 22]);
+
+    let summary_hint = format!(
+        "Subtítulos: {} · Título: {} px · {}",
+        state.caption_preset.name(),
+        title_px,
+        state.title_position.label(),
+    );
+    let foot = container(
+        row![
+            text(summary_hint).size(12).color(theme::MUTED),
+            space::horizontal(),
+            primary_button("Listo", Some(Message::CloseStyleEditor)),
+        ]
+        .spacing(12)
+        .align_y(Vertical::Center),
+    )
+    .width(Length::Fill)
+    .padding([12, 22]);
+
+    let dialog = opaque(
+        container(column![head, hline(), body, hline(), foot])
+            .max_width(810)
+            .style(theme::modal_sheet),
+    );
+
+    let backdrop = mouse_area(
+        container(space::Space::new())
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .style(theme::modal_backdrop),
+    )
+    .on_press(Message::CloseStyleEditor);
+
+    stack![
+        backdrop,
+        container(dialog)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .padding(24)
+            .center_x(Length::Fill)
+            .center_y(Length::Fill),
+    ]
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .into()
+}
+
+fn style_preview_canvas<'a>(
+    state: &'a State,
+    style: &CaptionStyle,
+    title_px: u32,
+) -> Element<'a, Message> {
+    const W: u32 = app::STYLE_PREVIEW_W;
+    const H: u32 = app::STYLE_PREVIEW_H;
+    const SCALE: f32 = (W as f32) / (render::OUT_W as f32);
+
+    let frame_bg: Element<'_, Message> = if let Some(handle) = state.style_preview_image() {
+        image(handle.clone())
+            .width(W)
+            .height(H)
+            .content_fit(ContentFit::Cover)
+            .into()
+    } else {
+        container(
+            column![
+                icons::video(26.0, theme::MUTED_2),
+                text("Vista previa 9:16").size(12).color(theme::MUTED_2),
+            ]
+            .spacing(6)
+            .align_x(Horizontal::Center),
+        )
+        .width(W)
+        .height(H)
+        .center_x(W)
+        .center_y(H)
+        .into()
+    };
+
+    let scrim = container(space::Space::new())
+        .width(W)
+        .height(H)
+        .style(theme::preview_scrim);
+
+    let caption_font = if style.font == Some(FONT_THEBOLDFONT_FAMILY) {
+        theme::FONT_CAPTION_BOLD
+    } else {
+        theme::FONT_CAPTION_TIKTOK
+    };
+    let force_uppercase = style.uppercase || style.font == Some(FONT_THEBOLDFONT_FAMILY);
+    let primary_col = ass_color(style.primary_color);
+    let highlight_col = ass_color(style.highlight_color);
+    let emphasis_col = ass_color(style.emphasis_color.unwrap_or(style.highlight_color));
+    let has_outline = style.stroke_color.is_some() && style.stroke_width > 0;
+
+    // 1. Capa superior: Título del reel (tamaño en vivo según `title_px`).
+    let preview_title_px = (title_px as f32 * SCALE).clamp(7.0, 26.0);
+    let title_lines = subtitle::split_title_lines(
+        state.style_preview_sample_title(),
+        force_uppercase,
+        title_px,
+        render::OUT_W,
+    );
+    let mut title_rows_fg = Column::new().spacing(2).align_x(Horizontal::Center);
+    let mut title_rows_shadow = Column::new().spacing(2).align_x(Horizontal::Center);
+
+    for line in &title_lines {
+        let mut row_fg = Row::new().spacing(4).align_y(Vertical::Center);
+        let mut row_sh = Row::new().spacing(4).align_y(Vertical::Center);
+        for word in line.split_whitespace() {
+            let col = if subtitle::is_emphasized_word(word) {
+                emphasis_col
+            } else {
+                primary_col
+            };
+            row_fg = row_fg.push(
+                text(word.to_string())
+                    .font(caption_font)
+                    .size(preview_title_px)
+                    .color(col)
+                    .wrapping(Wrapping::None),
+            );
+            row_sh = row_sh.push(
+                text(word.to_string())
+                    .font(caption_font)
+                    .size(preview_title_px)
+                    .color(Color::from_rgba(0.0, 0.0, 0.0, 0.92))
+                    .wrapping(Wrapping::None),
+            );
+        }
+        title_rows_fg = title_rows_fg.push(row_fg);
+        title_rows_shadow = title_rows_shadow.push(row_sh);
+    }
+
+    let title_block: Element<'static, Message> = if !has_outline && style.background {
+        container(title_rows_fg)
+            .padding([5, 9])
+            .style(theme::caption_pill(ass_color(style.background_color), 6.0))
+            .into()
+    } else {
+        stack![
+            container(title_rows_shadow).padding(Padding {
+                top: 1.5,
+                right: 0.0,
+                bottom: 0.0,
+                left: 1.5,
+            }),
+            container(title_rows_fg).padding(Padding {
+                top: 0.0,
+                right: 1.5,
+                bottom: 1.5,
+                left: 0.0,
+            }),
+        ]
+        .into()
+    };
+
+    let title_overlay = match style.title_position {
+        TitlePosition::Top => container(title_block)
+            .width(W)
+            .height(H)
+            .padding(Padding {
+                top: 33.5,
+                right: 10.0,
+                bottom: 0.0,
+                left: 10.0,
+            })
+            .align_x(Horizontal::Center)
+            .align_y(Vertical::Top),
+        TitlePosition::AboveSubtitles => {
+            let above_pad =
+                (subtitle::hook_above_subtitles_bottom_margin(style, render::OUT_H) as f32 * SCALE)
+                    .clamp(90.0, (H as f32) * 0.76);
+            container(title_block)
+                .width(W)
+                .height(H)
+                .padding(Padding {
+                    top: 0.0,
+                    right: 10.0,
+                    bottom: above_pad,
+                    left: 10.0,
+                })
+                .align_x(Horizontal::Center)
+                .align_y(Vertical::Bottom)
+        }
+    };
+
+    // 2. Capa inferior: Subtítulos "Lorem ipsum..." con la estética activa.
+    const SAMPLE_WORDS: [&str; 6] = ["Lorem", "ipsum", "dolor", "sit", "amet", "elit"];
+    let count = style.max_words_per_line.clamp(3, SAMPLE_WORDS.len());
+    let picked = &SAMPLE_WORDS[..count];
+    let split_idx = if count <= 3 { count } else { count.div_ceil(2) };
+    let sub_chunks: [&[&str]; 2] = [&picked[..split_idx], &picked[split_idx..]];
+
+    let preview_sub_px = (style.font_size as f32 * SCALE).clamp(11.0, 22.0);
+    let is_karaoke = style.animation == CaptionAnimation::Karaoke;
+    let active_box = style
+        .word_box
+        .then(|| style.word_box_color.unwrap_or(style.highlight_color))
+        .map(ass_color);
+
+    let mut sub_rows_fg = Column::new().spacing(2).align_x(Horizontal::Center);
+    let mut sub_rows_shadow = Column::new().spacing(2).align_x(Horizontal::Center);
+    let mut word_index = 0usize;
+
+    for chunk in sub_chunks {
+        if chunk.is_empty() {
+            continue;
+        }
+        let mut row_fg = Row::new().spacing(5).align_y(Vertical::Center);
+        let mut row_sh = Row::new().spacing(5).align_y(Vertical::Center);
+        for raw_word in chunk {
+            let disp = if force_uppercase {
+                raw_word.to_uppercase()
+            } else {
+                (*raw_word).to_string()
+            };
+            let is_active = is_karaoke && word_index == 1;
+            let fg_col = if is_active {
+                highlight_col
+            } else {
+                primary_col
+            };
+
+            if is_active && let Some(pill_bg) = active_box {
+                row_fg = row_fg.push(
+                    container(
+                        text(disp.clone())
+                            .font(caption_font)
+                            .size(preview_sub_px)
+                            .color(fg_col)
+                            .wrapping(Wrapping::None),
+                    )
+                    .padding([1, 5])
+                    .style(theme::caption_pill(pill_bg, 4.0)),
+                );
+                row_sh = row_sh.push(
+                    container(
+                        text(disp)
+                            .font(caption_font)
+                            .size(preview_sub_px)
+                            .color(Color::TRANSPARENT)
+                            .wrapping(Wrapping::None),
+                    )
+                    .padding([1, 5]),
+                );
+            } else {
+                row_fg = row_fg.push(
+                    text(disp.clone())
+                        .font(caption_font)
+                        .size(preview_sub_px)
+                        .color(fg_col)
+                        .wrapping(Wrapping::None),
+                );
+                row_sh = row_sh.push(
+                    text(disp)
+                        .font(caption_font)
+                        .size(preview_sub_px)
+                        .color(Color::from_rgba(0.0, 0.0, 0.0, 0.92))
+                        .wrapping(Wrapping::None),
+                );
+            }
+            word_index += 1;
+        }
+        sub_rows_fg = sub_rows_fg.push(row_fg);
+        sub_rows_shadow = sub_rows_shadow.push(row_sh);
+    }
+
+    let subtitle_block: Element<'static, Message> = if style.background {
+        container(sub_rows_fg)
+            .padding([5, 10])
+            .style(theme::caption_pill(ass_color(style.background_color), 6.0))
+            .into()
+    } else {
+        stack![
+            container(sub_rows_shadow).padding(Padding {
+                top: 1.5,
+                right: 0.0,
+                bottom: 0.0,
+                left: 1.5,
+            }),
+            container(sub_rows_fg).padding(Padding {
+                top: 0.0,
+                right: 1.5,
+                bottom: 1.5,
+                left: 0.0,
+            }),
+        ]
+        .into()
+    };
+
+    let bottom_pad =
+        (subtitle::subtitle_bottom_margin(style, render::OUT_H) as f32 * SCALE).clamp(38.0, 175.0);
+    let subtitle_overlay = container(subtitle_block)
+        .width(W)
+        .height(H)
+        .padding(Padding {
+            top: 0.0,
+            right: 10.0,
+            bottom: bottom_pad,
+            left: 10.0,
+        })
+        .align_x(Horizontal::Center)
+        .align_y(Vertical::Bottom);
+
+    container(
+        stack![frame_bg, scrim, title_overlay, subtitle_overlay]
+            .width(W)
+            .height(H),
+    )
+    .width(W)
+    .height(H)
+    .clip(true)
+    .style(theme::style_preview_stage)
+    .into()
+}
+
+fn style_meta_badge(label: &str) -> Element<'static, Message> {
+    container(
+        text(label.to_string())
+            .size(11)
+            .font(theme::FONT_MONO)
+            .color(theme::FG_2),
+    )
+    .padding([3, 8])
+    .style(theme::idle_badge)
+    .into()
+}
+
+fn style_swatch_chip(label: &'static str, color: Color) -> Element<'static, Message> {
+    container(
+        row![
+            container(space::Space::new())
+                .width(11)
+                .height(11)
+                .style(theme::color_swatch(color)),
+            text(label).size(11).color(theme::FG_2),
+        ]
+        .spacing(6)
+        .align_y(Vertical::Center),
+    )
+    .padding([3, 8])
+    .style(theme::idle_badge)
+    .into()
+}
+
+fn ass_color(ass: &str) -> Color {
+    subtitle::ass_color_to_rgba(ass)
+        .map(|(r, g, b, a)| Color::from_rgba8(r, g, b, a))
+        .unwrap_or(Color::WHITE)
 }
 
 fn setup_assemblyai_item(state: &State) -> Element<'_, Message> {
@@ -603,6 +1219,54 @@ fn setup_ffmpeg_item(state: &State) -> Element<'_, Message> {
                     .size(13)
                     .color(theme::MUTED),
                 status_block,
+            ]
+            .spacing(4)
+            .width(Length::Fill),
+        ]
+        .spacing(14)
+        .align_y(Vertical::Top),
+    )
+    .padding([16, 0])
+    .into()
+}
+
+fn setup_reel_duration_item(state: &State) -> Element<'_, Message> {
+    let ico = setup_icon(icons::clock(18.0, theme::FG_2));
+
+    let mut choices = Row::new().spacing(8).align_y(Vertical::Center);
+    for option in ReelDuration::ALL {
+        let is_selected = state.reel_duration == option;
+        let btn = button(
+            text(option.label())
+                .size(13)
+                .font(if is_selected {
+                    theme::FONT_SANS_SEMIBOLD
+                } else {
+                    theme::FONT_SANS_MEDIUM
+                })
+                .height(Length::Fill)
+                .align_x(Horizontal::Center)
+                .align_y(Vertical::Center),
+        )
+        .on_press(Message::SelectReelDuration(option))
+        .height(30)
+        .padding([0, 12])
+        .style(theme::option_btn(is_selected));
+        choices = choices.push(btn);
+    }
+
+    container(
+        row![
+            ico,
+            column![
+                text("Duración de reels")
+                    .size(14)
+                    .font(theme::FONT_SANS_SEMIBOLD)
+                    .color(theme::FG),
+                text("Elegí cuánto tiempo deben durar los clips propuestos.")
+                    .size(13)
+                    .color(theme::MUTED),
+                container(choices).padding([6, 0]),
             ]
             .spacing(4)
             .width(Length::Fill),
@@ -1121,10 +1785,17 @@ fn candidates_view(state: &State) -> Element<'_, Message> {
         "Generar clips".to_string()
     };
 
-    let foot = content_footer_split(
-        count_label.into(),
+    let actions = row![
+        secondary_button_lg(
+            "Editar estilo de reel",
+            (!state.is_busy()).then_some(Message::EditReelStyle),
+        ),
         primary_button_lg_owned(cta_text, state.can_generate().then_some(Message::Generate)),
-    );
+    ]
+    .spacing(10)
+    .align_y(Vertical::Center);
+
+    let foot = content_footer_split(count_label.into(), actions.into());
 
     column![col_header, list, foot]
         .width(Length::Fill)
@@ -1952,6 +2623,22 @@ fn secondary_button(label: &str, on_press: Option<Message>) -> Element<'_, Messa
     .on_press_maybe(on_press)
     .height(30)
     .padding([0, 14])
+    .style(theme::secondary_btn)
+    .into()
+}
+
+fn secondary_button_lg(label: &str, on_press: Option<Message>) -> Element<'_, Message> {
+    button(
+        text(label)
+            .size(14)
+            .font(theme::FONT_SANS_MEDIUM)
+            .height(Length::Fill)
+            .align_x(Horizontal::Center)
+            .align_y(Vertical::Center),
+    )
+    .on_press_maybe(on_press)
+    .height(36)
+    .padding([0, 18])
     .style(theme::secondary_btn)
     .into()
 }

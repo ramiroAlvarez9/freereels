@@ -4,6 +4,7 @@
 //! Credential Manager, Linux Secret Service) via the `keyring` crate, never in
 //! plaintext on disk.
 
+use crate::subtitle::{CaptionPreset, TITLE_FONT_SIZE_DEFAULT, TitlePosition};
 use keyring::Entry;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -38,11 +39,107 @@ impl LlmProvider {
     }
 }
 
+/// Rango de duración objetivo para los reels propuestos.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum ReelDuration {
+    /// 7 s a 45 s.
+    Short,
+    /// 30 s a 45 s (valor por defecto).
+    #[default]
+    Medium,
+    /// 30 s a 1 minuto 30 s.
+    Long,
+}
+
+impl ReelDuration {
+    pub const ALL: [ReelDuration; 3] = [
+        ReelDuration::Short,
+        ReelDuration::Medium,
+        ReelDuration::Long,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ReelDuration::Short => "7s a 45s",
+            ReelDuration::Medium => "30s a 45s",
+            ReelDuration::Long => "30s a 1 minuto 30s",
+        }
+    }
+
+    /// `(min_ms, max_ms)` para armar candidatos y acotar la selección.
+    pub fn bounds_ms(self) -> (u64, u64) {
+        match self {
+            ReelDuration::Short => (7_000, 45_000),
+            ReelDuration::Medium => (30_000, 45_000),
+            ReelDuration::Long => (30_000, 90_000),
+        }
+    }
+
+    /// Rango en inglés para los prompts de LLM.
+    pub fn prompt_range(self) -> &'static str {
+        match self {
+            ReelDuration::Short => "7-45 seconds",
+            ReelDuration::Medium => "30-45 seconds",
+            ReelDuration::Long => "30-90 seconds",
+        }
+    }
+}
+
+fn default_title_font_size() -> u32 {
+    TITLE_FONT_SIZE_DEFAULT
+}
+
 /// User preferences. API keys are NOT stored here — only in the keychain.
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Settings {
+    #[serde(default)]
     pub llm_provider: LlmProvider,
+    #[serde(default)]
     pub ollama_base_url: Option<String>,
+    #[serde(default)]
+    pub reel_duration: ReelDuration,
+    #[serde(default)]
+    pub caption_preset: CaptionPreset,
+    #[serde(default = "default_title_font_size")]
+    pub title_font_size: u32,
+    #[serde(default)]
+    pub title_position: TitlePosition,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            llm_provider: LlmProvider::default(),
+            ollama_base_url: None,
+            reel_duration: ReelDuration::default(),
+            caption_preset: CaptionPreset::default(),
+            title_font_size: TITLE_FONT_SIZE_DEFAULT,
+            title_position: TitlePosition::default(),
+        }
+    }
+}
+
+pub fn load_settings_from(path: &Path) -> Settings {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_settings_to(path: &Path, settings: &Settings) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let json = serde_json::to_string_pretty(settings).map_err(std::io::Error::other)?;
+    std::fs::write(path, json)
+}
+
+pub fn load_settings() -> Settings {
+    load_settings_from(&crate::paths::settings_file())
+}
+
+pub fn save_settings(settings: &Settings) -> std::io::Result<()> {
+    save_settings_to(&crate::paths::settings_file(), settings)
 }
 
 /// One API key, addressed by a stable id. `Display` returns the id — nunca el
@@ -401,5 +498,26 @@ mod tests {
             .mode()
             & 0o777;
         assert_eq!(mode, 0o600, "el archivo quedó con permisos {mode:o}");
+    }
+
+    #[test]
+    fn settings_persist_reel_duration_and_default_to_30_45s() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+
+        assert_eq!(
+            load_settings_from(&path).reel_duration,
+            ReelDuration::Medium
+        );
+        assert_eq!(ReelDuration::Medium.bounds_ms(), (30_000, 45_000));
+        assert_eq!(ReelDuration::Short.bounds_ms(), (7_000, 45_000));
+        assert_eq!(ReelDuration::Long.bounds_ms(), (30_000, 90_000));
+
+        let custom = Settings {
+            reel_duration: ReelDuration::Long,
+            ..Settings::default()
+        };
+        save_settings_to(&path, &custom).unwrap();
+        assert_eq!(load_settings_from(&path), custom);
     }
 }

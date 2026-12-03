@@ -10,7 +10,7 @@
 //! implementa: transcribir, seleccionar y renderizar viven en sus módulos.
 
 use crate::chatgpt;
-use crate::config::LlmProvider;
+use crate::config::{LlmProvider, ReelDuration};
 use crate::ffmpeg;
 use crate::model::{Clip, Segment, Word};
 use crate::paths;
@@ -133,20 +133,26 @@ impl Selection {
         &mut self,
         words: &[Word],
         max_candidates: usize,
+        duration: ReelDuration,
     ) -> anyhow::Result<(Option<String>, Vec<Segment>)> {
         match self {
-            Selection::Heuristic => Ok((None, select::candidate_segments(words, max_candidates))),
+            Selection::Heuristic => Ok((
+                None,
+                select::candidate_segments_for_duration(words, max_candidates, duration),
+            )),
             Selection::Llm {
                 provider,
                 key,
                 base_url,
             } => {
                 let segments =
-                    select::select_with_llm(*provider, key, base_url.as_deref(), words).await?;
+                    select::select_with_llm(*provider, key, base_url.as_deref(), words, duration)
+                        .await?;
                 Ok((None, segments.into_iter().take(max_candidates).collect()))
             }
             Selection::ChatGpt { session } => {
-                let suggested = chatgpt::suggest_candidates(session, words, max_candidates).await?;
+                let suggested =
+                    chatgpt::suggest_candidates(session, words, max_candidates, duration).await?;
                 Ok((Some(suggested.model), suggested.candidates))
             }
         }
@@ -227,6 +233,7 @@ pub struct Pipeline {
     pub ffmpeg: PathBuf,
     pub selection: Selection,
     pub max_candidates: usize,
+    pub reel_duration: ReelDuration,
     pub style: CaptionStyle,
     /// Directorio opcional donde cachear transcripciones por huella del video.
     pub cache_dir: Option<PathBuf>,
@@ -239,6 +246,7 @@ impl Pipeline {
             ffmpeg: ffmpeg.into(),
             selection: Selection::Heuristic,
             max_candidates: select::DEFAULT_MAX_CANDIDATES,
+            reel_duration: ReelDuration::default(),
             style: CaptionStyle::default(),
             cache_dir: None,
         }
@@ -292,7 +300,7 @@ impl Pipeline {
         let source_duration_ms = (source_duration_secs * 1000.0).round() as u64;
         let (model, segments) = self
             .selection
-            .candidates(&words, self.max_candidates)
+            .candidates(&words, self.max_candidates, self.reel_duration)
             .await?;
         let segments = select::snap_segments_to_words(segments, &words);
         let candidates =
@@ -574,7 +582,10 @@ mod tests {
             .map(|i| word("frase.", i * 20_000, i * 20_000 + 16_000))
             .collect();
         let mut selection = Selection::Heuristic;
-        let (model, candidates) = selection.candidates(&words, 5).await.unwrap();
+        let (model, candidates) = selection
+            .candidates(&words, 5, ReelDuration::default())
+            .await
+            .unwrap();
         assert!(model.is_none());
         assert_eq!(candidates.len(), 5);
         assert!(candidates.last().unwrap().start_ms > 500_000);

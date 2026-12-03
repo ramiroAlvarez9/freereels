@@ -1,6 +1,6 @@
 //! Segment selection: LLM (OpenAI/Anthropic/Google/Ollama) or heuristic fallback.
 
-use crate::config::LlmProvider;
+use crate::config::{LlmProvider, ReelDuration};
 use crate::model::{Segment, Word};
 use anyhow::Context;
 
@@ -45,17 +45,20 @@ const CLAUSE_PAUSE_MS: u64 = 180;
 /// para darle al LLM timestamps de cláusula sin atomizar enumeraciones cortas.
 const CLAUSE_SPLIT_MIN_MS: u64 = 3_000;
 
-const SYSTEM_PROMPT: &str = "\
-You are a short-form video editor. Given a transcript with millisecond timestamps, \
-choose the 2-5 most engaging, self-contained segments (typically 15-45 seconds, but \
-trust your editorial judgment: a longer segment is fine if it needs the room) that would make \
-viral vertical clips. Always start at the exact start_ms of a complete sentence/line and end \
-at the exact end_ms of a complete sentence/line; never interpolate timestamps mid-line or \
-start mid-thought. Return ONLY a JSON array of objects, no prose, no markdown: \
-[{\"start_ms\": number, \"end_ms\": number, \"title\": \"3-9 word punchy on-screen hook headline \
-in the transcript's language (grounded in the segment, reframe rather than repeating opening words \
-verbatim; plain text, no quotes, hashtags, or emojis)\", \
-\"reason\": \"one short sentence\"}]. Times must be within the transcript bounds and non-overlapping.";
+fn system_prompt(duration: ReelDuration) -> String {
+    let range = duration.prompt_range();
+    format!(
+        "You are a short-form video editor. Given a transcript with millisecond timestamps, \
+choose the 2-5 most engaging, self-contained segments ({range}, respecting sentence boundaries) \
+that would make viral vertical clips. Always start at the exact start_ms of a complete \
+sentence/line and end at the exact end_ms of a complete sentence/line; never interpolate \
+timestamps mid-line or start mid-thought. Return ONLY a JSON array of objects, no prose, no \
+markdown: [{{\"start_ms\": number, \"end_ms\": number, \"title\": \"3-9 word punchy on-screen \
+hook headline in the transcript's language (grounded in the segment, reframe rather than \
+repeating opening words verbatim; plain text, no quotes, hashtags, or emojis)\", \
+\"reason\": \"one short sentence\"}}]. Times must be within the transcript bounds and non-overlapping."
+    )
+}
 
 /// A phrase (usually a sentence) with its time span.
 #[derive(Debug, Clone)]
@@ -179,6 +182,25 @@ pub fn select_heuristic_with_max(words: &[Word], max_clips: usize) -> Vec<Segmen
 /// de 15-45 s a lo largo de toda la transcripción. Si sobran candidatos, se
 /// muestrean de forma pareja para que el usuario vea todo el video.
 pub fn candidate_segments(words: &[Word], max: usize) -> Vec<Segment> {
+    candidate_segments_with_bounds(words, max, HEURISTIC_MIN_MS, HEURISTIC_MAX_MS)
+}
+
+/// Igual que [`candidate_segments`], usando el rango de duración elegido en Configuración.
+pub fn candidate_segments_for_duration(
+    words: &[Word],
+    max: usize,
+    duration: ReelDuration,
+) -> Vec<Segment> {
+    let (min_ms, max_ms) = duration.bounds_ms();
+    candidate_segments_with_bounds(words, max, min_ms, max_ms)
+}
+
+fn candidate_segments_with_bounds(
+    words: &[Word],
+    max: usize,
+    min_ms: u64,
+    max_ms: u64,
+) -> Vec<Segment> {
     if max == 0 {
         return Vec::new();
     }
@@ -188,7 +210,7 @@ pub fn candidate_segments(words: &[Word], max: usize) -> Vec<Segment> {
 
     while index < phrases.len() {
         let start_ms = phrases[index].start_ms;
-        let limit_ms = start_ms.saturating_add(HEURISTIC_MAX_MS);
+        let limit_ms = start_ms.saturating_add(max_ms);
         let mut end_ms = phrases[index].end_ms;
         let mut title = phrases[index].text.clone();
         let mut next = index + 1;
@@ -201,7 +223,7 @@ pub fn candidate_segments(words: &[Word], max: usize) -> Vec<Segment> {
             next += 1;
         }
 
-        if end_ms.saturating_sub(start_ms) >= HEURISTIC_MIN_MS {
+        if end_ms.saturating_sub(start_ms) >= min_ms {
             segments.push(Segment {
                 start_ms,
                 end_ms,
@@ -312,19 +334,17 @@ pub async fn select_with_llm(
     key: &str,
     ollama_base_url: Option<&str>,
     words: &[Word],
+    duration: ReelDuration,
 ) -> anyhow::Result<Vec<Segment>> {
     let transcript = transcript_for_llm(words);
     let user = format!("Transcript (times in ms):\n{transcript}");
+    let system = system_prompt(duration);
 
     let raw = match provider {
-        LlmProvider::OpenAi => openai_chat(key, OPENAI_MODEL, SYSTEM_PROMPT, &user).await?,
-        LlmProvider::Anthropic => {
-            anthropic_chat(key, ANTHROPIC_MODEL, SYSTEM_PROMPT, &user).await?
-        }
-        LlmProvider::Google => google_chat(key, GOOGLE_MODEL, SYSTEM_PROMPT, &user).await?,
-        LlmProvider::Ollama => {
-            ollama_chat(ollama_base_url, OLLAMA_MODEL, SYSTEM_PROMPT, &user).await?
-        }
+        LlmProvider::OpenAi => openai_chat(key, OPENAI_MODEL, &system, &user).await?,
+        LlmProvider::Anthropic => anthropic_chat(key, ANTHROPIC_MODEL, &system, &user).await?,
+        LlmProvider::Google => google_chat(key, GOOGLE_MODEL, &system, &user).await?,
+        LlmProvider::Ollama => ollama_chat(ollama_base_url, OLLAMA_MODEL, &system, &user).await?,
     };
 
     let segments = parse_segments(&raw)?;
@@ -938,5 +958,36 @@ mod tests {
         // Y es idempotente si se vuelve a pasar en render_selected.
         let again = snap_segments_to_words(snapped.clone(), &words);
         assert_eq!(again, snapped);
+    }
+
+    #[test]
+    fn candidate_segments_for_duration_honors_all_three_ranges() {
+        // 12 frases de 10 s seguidas (total 120 s).
+        let words: Vec<Word> = (0..12)
+            .map(|i| word("frase.", i * 10_000, i * 10_000 + 9_500))
+            .collect();
+
+        // Short (7–45 s) acepta hasta una frase suelta de ~9.5 s.
+        let short_single = vec![word("breve.", 0, 8_000)];
+        assert_eq!(
+            candidate_segments_for_duration(&short_single, 10, ReelDuration::Short).len(),
+            1
+        );
+        assert!(
+            candidate_segments_for_duration(&short_single, 10, ReelDuration::Medium).is_empty()
+        );
+
+        // Medium (30–45 s) acota a ≤ 45 s; Long (30–90 s) arma bloques de hasta 90 s.
+        let med = candidate_segments_for_duration(&words, 10, ReelDuration::Medium);
+        let long = candidate_segments_for_duration(&words, 10, ReelDuration::Long);
+        assert!(
+            med.iter()
+                .all(|s| (30_000..=45_000).contains(&(s.end_ms - s.start_ms)))
+        );
+        assert!(long.iter().any(|s| s.end_ms - s.start_ms > 45_000));
+        assert!(
+            long.iter()
+                .all(|s| (30_000..=90_000).contains(&(s.end_ms - s.start_ms)))
+        );
     }
 }

@@ -6,7 +6,9 @@
 use freereels::app::State;
 use iced::font::{Family, Font, Weight};
 use iced::theme::Palette;
-use iced::widget::{button, container, progress_bar, scrollable, text_input};
+use iced::widget::{
+    button, container, overlay, pick_list, progress_bar, scrollable, slider, text_input,
+};
 use iced::{Background, Border, Color, Shadow, Theme, border};
 
 // ---------------------------------------------------------------------------
@@ -31,6 +33,18 @@ pub const FONT_MONO: Font = Font::with_name("JetBrains Mono");
 pub const FONT_MONO_MEDIUM: Font = Font {
     family: Family::Name("JetBrains Mono"),
     weight: Weight::Medium,
+    ..Font::DEFAULT
+};
+
+// Tipografías reales de los presets de subtítulos (nombre tipográfico ID 16 de cada TTF).
+pub const FONT_CAPTION_BOLD: Font = Font {
+    family: Family::Name("THE BOLD FONT"),
+    weight: Weight::Bold,
+    ..Font::DEFAULT
+};
+pub const FONT_CAPTION_TIKTOK: Font = Font {
+    family: Family::Name("TikTok Sans"),
+    weight: Weight::Bold,
     ..Font::DEFAULT
 };
 
@@ -358,6 +372,30 @@ pub fn chip_btn(_theme: &Theme, status: button::Status) -> button::Style {
     }
 }
 
+pub fn option_btn(selected: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_theme, status| {
+        if selected {
+            let bg = match status {
+                button::Status::Hovered | button::Status::Pressed => ACCENT_SOFT_2,
+                _ => ACCENT_SOFT,
+            };
+            button::Style {
+                background: Some(Background::Color(bg)),
+                text_color: FG,
+                border: Border {
+                    color: ACCENT,
+                    width: 1.0,
+                    radius: RADIUS_CONTROL.into(),
+                },
+                shadow: Shadow::default(),
+                snap: true,
+            }
+        } else {
+            secondary_btn(_theme, status)
+        }
+    }
+}
+
 pub fn step_btn(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_theme, status| {
         if matches!(status, button::Status::Disabled) && !active {
@@ -428,6 +466,50 @@ pub fn preview_frame_box(_theme: &Theme) -> container::Style {
             color: SEP_STRONG,
             width: 1.0,
             radius: RADIUS_CONTROL.into(),
+        },
+        ..container::Style::default()
+    }
+}
+
+pub fn style_preview_stage(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(Color::from_rgb8(0x10, 0x10, 0x13))),
+        border: Border {
+            color: SEP_STRONG,
+            width: 1.0,
+            radius: 12.0.into(),
+        },
+        shadow: Shadow {
+            color: Color::from_rgba(0.0, 0.0, 0.0, 0.45),
+            offset: iced::Vector::new(0.0, 10.0),
+            blur_radius: 26.0,
+        },
+        ..container::Style::default()
+    }
+}
+
+pub fn preview_scrim(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(Color::from_rgba(0.0, 0.0, 0.0, 0.22))),
+        ..container::Style::default()
+    }
+}
+
+pub fn caption_pill(bg: Color, radius: f32) -> impl Fn(&Theme) -> container::Style {
+    move |_theme| container::Style {
+        background: Some(Background::Color(bg)),
+        border: border::rounded(radius),
+        ..container::Style::default()
+    }
+}
+
+pub fn color_swatch(color: Color) -> impl Fn(&Theme) -> container::Style {
+    move |_theme| container::Style {
+        background: Some(Background::Color(color)),
+        border: Border {
+            color: Color::from_rgba(1.0, 1.0, 1.0, 0.24),
+            width: 1.0,
+            radius: 99.0.into(),
         },
         ..container::Style::default()
     }
@@ -540,6 +622,64 @@ pub fn progress_style(_theme: &Theme) -> progress_bar::Style {
         background: Background::Color(SURFACE_3),
         bar: Background::Color(ACCENT),
         border: border::rounded(3.0),
+    }
+}
+
+pub fn pick_list_style(_theme: &Theme, status: pick_list::Status) -> pick_list::Style {
+    let (bg, border_color) = match status {
+        pick_list::Status::Opened { .. } => (SURFACE_3, ACCENT),
+        pick_list::Status::Hovered => (SURFACE_3, MUTED),
+        pick_list::Status::Active => (SURFACE_2, SEP_STRONG),
+    };
+    pick_list::Style {
+        text_color: FG,
+        placeholder_color: MUTED_2,
+        handle_color: FG_2,
+        background: Background::Color(bg),
+        border: Border {
+            color: border_color,
+            width: 1.0,
+            radius: RADIUS_CONTROL.into(),
+        },
+    }
+}
+
+pub fn pick_list_menu_style(_theme: &Theme) -> overlay::menu::Style {
+    overlay::menu::Style {
+        background: Background::Color(SURFACE_2),
+        border: Border {
+            color: SEP_STRONG,
+            width: 1.0,
+            radius: RADIUS_ROW.into(),
+        },
+        text_color: FG,
+        selected_text_color: FG,
+        selected_background: Background::Color(ACCENT_SOFT_2),
+        shadow: Shadow {
+            color: Color::from_rgba(0.0, 0.0, 0.0, 0.5),
+            offset: iced::Vector::new(0.0, 8.0),
+            blur_radius: 24.0,
+        },
+    }
+}
+
+pub fn slider_style(_theme: &Theme, status: slider::Status) -> slider::Style {
+    let radius = match status {
+        slider::Status::Hovered | slider::Status::Dragged => 8.5,
+        slider::Status::Active => 7.5,
+    };
+    slider::Style {
+        rail: slider::Rail {
+            backgrounds: (Background::Color(ACCENT), Background::Color(SURFACE_3)),
+            width: 5.0,
+            border: border::rounded(3.0),
+        },
+        handle: slider::Handle {
+            shape: slider::HandleShape::Circle { radius },
+            background: Background::Color(Color::WHITE),
+            border_width: 2.0,
+            border_color: ACCENT,
+        },
     }
 }
 

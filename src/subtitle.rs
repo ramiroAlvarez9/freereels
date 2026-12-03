@@ -130,6 +130,8 @@ impl CaptionPreset {
                 position_y: 0.80,
                 alignment: CaptionAlignment::Bottom,
                 margin_v: 260,
+                title_font_size: None,
+                title_position: TitlePosition::Top,
             },
             CaptionPreset::Hormozi => CaptionStyle {
                 font: Some(FONT_THEBOLDFONT_FAMILY),
@@ -152,6 +154,8 @@ impl CaptionPreset {
                 position_y: 0.74,
                 alignment: CaptionAlignment::Bottom,
                 margin_v: 260,
+                title_font_size: None,
+                title_position: TitlePosition::Top,
             },
             CaptionPreset::MrBeast => CaptionStyle {
                 font: Some(FONT_THEBOLDFONT_FAMILY),
@@ -174,6 +178,8 @@ impl CaptionPreset {
                 position_y: 0.70,
                 alignment: CaptionAlignment::Bottom,
                 margin_v: 260,
+                title_font_size: None,
+                title_position: TitlePosition::Top,
             },
             CaptionPreset::Minimal => CaptionStyle {
                 font: Some(FONT_TIKTOKSANS_FAMILY),
@@ -196,6 +202,8 @@ impl CaptionPreset {
                 position_y: 0.82,
                 alignment: CaptionAlignment::Bottom,
                 margin_v: 260,
+                title_font_size: None,
+                title_position: TitlePosition::Top,
             },
             CaptionPreset::TikTok => CaptionStyle {
                 font: Some(FONT_TIKTOKSANS_FAMILY),
@@ -218,6 +226,8 @@ impl CaptionPreset {
                 position_y: 0.78,
                 alignment: CaptionAlignment::Bottom,
                 margin_v: 260,
+                title_font_size: None,
+                title_position: TitlePosition::Top,
             },
             CaptionPreset::Neon => CaptionStyle {
                 font: Some(FONT_THEBOLDFONT_FAMILY),
@@ -240,6 +250,8 @@ impl CaptionPreset {
                 position_y: 0.76,
                 alignment: CaptionAlignment::Bottom,
                 margin_v: 260,
+                title_font_size: None,
+                title_position: TitlePosition::Top,
             },
             CaptionPreset::Podcast => CaptionStyle {
                 font: Some(FONT_TIKTOKSANS_FAMILY),
@@ -262,7 +274,41 @@ impl CaptionPreset {
                 position_y: 0.80,
                 alignment: CaptionAlignment::Bottom,
                 margin_v: 260,
+                title_font_size: None,
+                title_position: TitlePosition::Top,
             },
+        }
+    }
+}
+
+impl std::fmt::Display for CaptionPreset {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+/// Rango permitido y valor por defecto del tamaño del título superior en píxeles (lienzo 1080×1920).
+pub const TITLE_FONT_SIZE_MIN: u32 = 28;
+pub const TITLE_FONT_SIZE_MAX: u32 = 96;
+pub const TITLE_FONT_SIZE_DEFAULT: u32 = 52;
+
+/// Ubicación vertical del título quemado en el arranque del reel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum TitlePosition {
+    /// Zona segura superior del cuadro (valor por defecto).
+    #[default]
+    Top,
+    /// Justo por encima de los subtítulos, con separación legible.
+    AboveSubtitles,
+}
+
+impl TitlePosition {
+    pub const ALL: [TitlePosition; 2] = [TitlePosition::Top, TitlePosition::AboveSubtitles];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            TitlePosition::Top => "Arriba (por defecto)",
+            TitlePosition::AboveSubtitles => "Encima de subtítulos",
         }
     }
 }
@@ -313,6 +359,11 @@ pub struct CaptionStyle {
     /// campo `MarginV` de ASS y evita el bug de multiplicarlo por la altura:
     /// `260 * 1920 = 499200` deja el texto fuera de cuadro.
     pub margin_v: u32,
+    /// Tamaño opcional en píxeles del título superior (`Hook`) en 1080×1920.
+    /// Si es `None`, se calcula en proporción a `font_size`.
+    pub title_font_size: Option<u32>,
+    /// Posición vertical del título (`Top` arriba o `AboveSubtitles` sobre los subtítulos).
+    pub title_position: TitlePosition,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -359,6 +410,25 @@ pub fn hex_to_ass_color(hex: &str) -> Option<String> {
     let g = u8::from_str_radix(&rgb[2..4], 16).ok()?;
     let b = u8::from_str_radix(&rgb[4..6], 16).ok()?;
     Some(format!("&H{alpha:02X}{b:02X}{g:02X}{r:02X}&"))
+}
+
+/// Convierte un color ASS (`&HAABBGGRR&` o `&HBBGGRR&`) a `(r, g, b, alpha_0_1)`.
+pub fn ass_color_to_rgba(ass: &str) -> Option<(u8, u8, u8, f32)> {
+    let hex = ass
+        .trim()
+        .strip_prefix("&H")
+        .or_else(|| ass.trim().strip_prefix("&h"))?
+        .trim_end_matches('&');
+    let (ass_alpha, bgr) = match hex.len() {
+        8 => (u8::from_str_radix(&hex[0..2], 16).ok()?, &hex[2..8]),
+        6 => (0u8, hex),
+        _ => return None,
+    };
+    let b = u8::from_str_radix(&bgr[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&bgr[2..4], 16).ok()?;
+    let r = u8::from_str_radix(&bgr[4..6], 16).ok()?;
+    let alpha = (255u8.saturating_sub(ass_alpha) as f32) / 255.0;
+    Some((r, g, b, alpha))
 }
 
 /// Una palabra individual dentro de un [`Cue`], con tiempos locales al clip.
@@ -657,6 +727,26 @@ fn safe_vertical_position(video_height: u32, font_px: u32, position_y: f32) -> u
     desired_y.clamp(min_top, max_y) as u32
 }
 
+/// Distancia en píxeles desde el borde inferior del lienzo `out_h` hasta la base de los subtítulos.
+pub fn subtitle_bottom_margin(style: &CaptionStyle, out_h: u32) -> u32 {
+    let pos_y = match style.alignment {
+        CaptionAlignment::Top => 0.15,
+        CaptionAlignment::Center => 0.50,
+        CaptionAlignment::Bottom => style.position_y,
+    };
+    let y_pos = safe_vertical_position(out_h, style.font_size, pos_y);
+    out_h.saturating_sub(y_pos)
+}
+
+/// Distancia en píxeles desde el borde inferior de `out_h` hasta la base del título cuando
+/// se ubica encima de los subtítulos (`TitlePosition::AboveSubtitles`), dejando margen libre
+/// para 2 líneas de subtítulos más aire visual.
+pub fn hook_above_subtitles_bottom_margin(style: &CaptionStyle, out_h: u32) -> u32 {
+    let sub_bottom = subtitle_bottom_margin(style, out_h);
+    let sub_block_reserve = (style.font_size as f32 * 2.35) as u32 + 68;
+    (sub_bottom + sub_block_reserve).min((out_h * 3) / 4)
+}
+
 fn format_word_text(text: &str, uppercase: bool) -> String {
     let transformed = if uppercase {
         text.to_uppercase()
@@ -793,8 +883,35 @@ pub fn sanitize_hook_title(raw: &str) -> Option<String> {
     (!title.is_empty()).then_some(title)
 }
 
-/// Parte las palabras del título en 1 línea o 2 líneas balanceadas al medio
-/// (portado de `_balance_title_lines` en `captions.py` de SupoClip).
+/// Parte las palabras del título en líneas balanceadas para que entren dentro
+/// del ancho útil del lienzo `out_w` al tamaño `base_px` elegido.
+pub fn split_title_lines(
+    raw_title: &str,
+    force_uppercase: bool,
+    base_px: u32,
+    out_w: u32,
+) -> Vec<String> {
+    let Some(clean) = sanitize_hook_title(raw_title) else {
+        return Vec::new();
+    };
+    let title_text = if force_uppercase {
+        clean.to_uppercase()
+    } else {
+        clean
+    };
+    let words: Vec<&str> = title_text.split_whitespace().collect();
+    if words.is_empty() {
+        return Vec::new();
+    }
+    let margin_x = 48u32.max((out_w as f32 * HOOK_TITLE_TOP_MARGIN_FRAC) as u32);
+    let usable_width = out_w.saturating_sub(margin_x.saturating_mul(2)).max(120);
+    let max_chars = 8usize.max((usable_width as f32 / (base_px.max(1) as f32 * 0.52)) as usize);
+    balance_title_lines(&words, max_chars)
+}
+
+/// Parte las palabras del título en 1 o 2 líneas balanceadas al medio (portado
+/// de `_balance_title_lines` en `captions.py` de SupoClip) y, si el tamaño de
+/// fuente es muy grande y 2 líneas aún superan `max_chars`, envuelve por renglón.
 fn balance_title_lines(words: &[&str], max_chars: usize) -> Vec<String> {
     let text = words.join(" ");
     let total_chars = text.chars().count();
@@ -812,7 +929,32 @@ fn balance_title_lines(words: &[&str], max_chars: usize) -> Vec<String> {
             best_lines = vec![first, second];
         }
     }
-    best_lines
+    if best_longest <= max_chars || words.len() < 3 {
+        return best_lines;
+    }
+
+    let mut wrapped: Vec<String> = Vec::new();
+    let mut current = String::new();
+    for word in words {
+        let candidate_len = if current.is_empty() {
+            word.chars().count()
+        } else {
+            current.chars().count() + 1 + word.chars().count()
+        };
+        if !current.is_empty() && candidate_len > max_chars {
+            wrapped.push(current);
+            current = (*word).to_string();
+        } else {
+            if !current.is_empty() {
+                current.push(' ');
+            }
+            current.push_str(word);
+        }
+    }
+    if !current.is_empty() {
+        wrapped.push(current);
+    }
+    wrapped
 }
 
 /// Construye `(style_line, dialogue_line)` para el título superior del reel
@@ -828,16 +970,15 @@ fn build_hook_title_ass(
     out_h: u32,
     duration_ms: u64,
 ) -> Option<(String, String)> {
-    let clean = sanitize_hook_title(raw_title)?;
     let font_name = style.font.unwrap_or("Sans");
     let force_uppercase = style.uppercase || style.font == Some(FONT_THEBOLDFONT_FAMILY);
-    let title_text = if force_uppercase {
-        clean.to_uppercase()
-    } else {
-        clean
-    };
-    let words: Vec<&str> = title_text.split_whitespace().collect();
-    if words.is_empty() {
+    let base_px = style
+        .title_font_size
+        .map(|px| px.clamp(TITLE_FONT_SIZE_MIN, TITLE_FONT_SIZE_MAX))
+        .unwrap_or_else(|| ((style.font_size as f32 * 0.82) as u32).clamp(34, 66));
+
+    let lines = split_title_lines(raw_title, force_uppercase, base_px, out_w);
+    if lines.is_empty() {
         return None;
     }
 
@@ -856,16 +997,12 @@ fn build_hook_title_ass(
     };
     let back_color = style.background_color;
 
-    // Ligeramente menor que los subtítulos para que la voz siga siendo protagonista.
-    let base_px = ((style.font_size as f32 * 0.82) as u32).clamp(34, 66);
     let margin_x = 48u32.max((out_w as f32 * HOOK_TITLE_TOP_MARGIN_FRAC) as u32);
     let usable_width = out_w.saturating_sub(margin_x.saturating_mul(2)).max(120);
-    let max_chars = 10usize.max((usable_width as f32 / (base_px as f32 * 0.52)) as usize);
-
-    let lines = balance_title_lines(&words, max_chars);
+    let max_chars = 8usize.max((usable_width as f32 / (base_px as f32 * 0.52)) as usize);
     let longest = lines.iter().map(|l| l.chars().count()).max().unwrap_or(1);
     let hook_px = if longest > max_chars {
-        ((usable_width as f32 / (longest as f32 * 0.52)) as u32).clamp(30, base_px)
+        ((usable_width as f32 / (longest as f32 * 0.52)) as u32).clamp(24.min(base_px), base_px)
     } else {
         base_px
     };
@@ -887,13 +1024,19 @@ fn build_hook_title_ass(
     } else {
         0
     };
-    let margin_v = 48u32
-        .max((out_h as f32 * HOOK_TITLE_TOP_MARGIN_FRAC) as u32)
-        .min(out_h);
+    let (hook_alignment, margin_v) = match style.title_position {
+        TitlePosition::Top => {
+            let mv = 48u32
+                .max((out_h as f32 * HOOK_TITLE_TOP_MARGIN_FRAC) as u32)
+                .min(out_h);
+            (8u32, mv)
+        }
+        TitlePosition::AboveSubtitles => (2u32, hook_above_subtitles_bottom_margin(style, out_h)),
+    };
 
     let style_line = format!(
         "Style: Hook,{font_name},{hook_px},{primary},&H000000FF&,{outline_color},{back_color},\
-         -1,0,0,0,100,100,0,0,{border_style},{outline_px},{shadow_px},8,60,60,{margin_v},1\n"
+         -1,0,0,0,100,100,0,0,{border_style},{outline_px},{shadow_px},{hook_alignment},60,60,{margin_v},1\n"
     );
 
     let rendered_lines: Vec<String> = lines
@@ -1494,6 +1637,36 @@ mod tests {
             OUT_H_CONST,
         );
         assert!(short.contains("Dialogue: 1,0:00:00.00,0:00:01.20,Hook,"));
+    }
+
+    #[test]
+    fn custom_title_font_size_and_ass_color_parser_work() {
+        let style = CaptionStyle {
+            title_font_size: Some(78),
+            title_position: TitlePosition::AboveSubtitles,
+            ..CaptionStyle::default()
+        };
+        let ass = build_ass_with_title(
+            &[],
+            &style,
+            Some("Gancho corto"),
+            5_000,
+            OUT_W_CONST,
+            OUT_H_CONST,
+        );
+        let expected_mv = hook_above_subtitles_bottom_margin(&style, OUT_H_CONST);
+        assert!(
+            ass.contains("Style: Hook,THE BOLD FONT (FREE VERSION),78,")
+                && ass.contains(&format!(",2,60,60,{expected_mv},1")),
+            "{ass}"
+        );
+        assert!(expected_mv > subtitle_bottom_margin(&style, OUT_H_CONST) + 150);
+        assert_eq!(
+            ass_color_to_rgba("&H0000E0FF&"),
+            Some((0xFF, 0xE0, 0x00, 1.0))
+        );
+        let (_, _, _, alpha) = ass_color_to_rgba("&H7F000000&").unwrap();
+        assert!((alpha - 128.0 / 255.0).abs() < 0.01);
     }
 
     const OUT_W_CONST: u32 = 1080;

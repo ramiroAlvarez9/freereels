@@ -110,9 +110,14 @@ fn home() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
-/// Donde viven los binarios externos descargados (ffmpeg, yt-dlp).
+/// Directorio donde viven los binarios externos descargados (ffmpeg, yt-dlp).
 pub fn tools_dir() -> PathBuf {
     data_dir().join("tools")
+}
+
+/// Archivo JSON donde se guardan las preferencias no sensibles del usuario.
+pub fn settings_file() -> PathBuf {
+    data_dir().join("settings.json")
 }
 
 pub fn clips_dir() -> PathBuf {

@@ -48,17 +48,22 @@ const SCOPES: &str =
     "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct";
 const PLAN_SCOPE: &str = "chatgpt.tokens.use.direct";
 /// Nombres sugeridos para elegir un candidato a candidato.
-const SYSTEM_PROMPT: &str = "\
-You are a short-form video editor. You receive a slice of a transcript with ABSOLUTE millisecond \
-timestamps (each line starts with start–end). Return ONLY a JSON array (no prose, no markdown) of \
-self-contained, engaging segments that would make good vertical clips. Prefer segments of 15-45 \
-seconds, but respect sentence boundaries: always use the exact start_ms from the beginning of a \
-complete sentence/line and the exact end_ms from the end of a complete sentence/line; never \
-interpolate timestamps mid-line or start mid-sentence. Times must be inside this slice and \
-non-overlapping. Each item: {\"start_ms\": number, \"end_ms\": number, \"title\": \"3-9 word punchy \
-on-screen hook headline in the transcript language (grounded in the segment, reframe rather than \
-repeating opening words verbatim; plain text, no quotes, hashtags, or emojis)\", \
-\"reason\": \"one short sentence\"}.";
+fn system_prompt(duration: config::ReelDuration) -> String {
+    let range = duration.prompt_range();
+    let (min_ms, max_ms) = duration.bounds_ms();
+    format!(
+        "You are a short-form video editor. You receive a slice of a transcript with ABSOLUTE \
+millisecond timestamps (each line starts with start–end). Return ONLY a JSON array (no prose, \
+no markdown) of self-contained, engaging segments that would make good vertical clips. Target \
+segments of {range} ({min_ms}–{max_ms} ms), respecting sentence boundaries: always use the \
+exact start_ms from the beginning of a complete sentence/line and the exact end_ms from the end \
+of a complete sentence/line; never interpolate timestamps mid-line or start mid-sentence. Times \
+must be inside this slice and non-overlapping. Each item: {{\"start_ms\": number, \"end_ms\": \
+number, \"title\": \"3-9 word punchy on-screen hook headline in the transcript language \
+(grounded in the segment, reframe rather than repeating opening words verbatim; plain text, no \
+quotes, hashtags, or emojis)\", \"reason\": \"one short sentence\"}}."
+    )
+}
 
 /// Sesión persistida en el keychain. Un registro por `client_id` emitido.
 ///
@@ -695,11 +700,13 @@ pub async fn suggest_candidates(
     session: &mut Session,
     words: &[Word],
     max: usize,
+    duration: config::ReelDuration,
 ) -> anyhow::Result<Suggested> {
     let token = access_token(session).await?;
     let models = list_models(&token).await?;
     let model = pick_model(&models).context("la cuenta no expone modelos utilizables")?;
 
+    let system = system_prompt(duration);
     let chunks = select::chunk_transcript(words, 12_000);
     let per_chunk = ((max as f64 / chunks.len().max(1) as f64).ceil() as usize).clamp(1, 6);
     let mut candidates: Vec<Segment> = Vec::new();
@@ -708,10 +715,14 @@ pub async fn suggest_candidates(
 
     for chunk in &chunks {
         let user = format!(
-            "Slice: {}–{} ms. Return at most {} segments from THIS slice only.\n\n{}",
-            chunk.start_ms, chunk.end_ms, per_chunk, chunk.text
+            "Slice: {}–{} ms. Return at most {} segments ({}) from THIS slice only.\n\n{}",
+            chunk.start_ms,
+            chunk.end_ms,
+            per_chunk,
+            duration.prompt_range(),
+            chunk.text
         );
-        match responses_text(&token, &model, SYSTEM_PROMPT, &user).await {
+        match responses_text(&token, &model, &system, &user).await {
             Ok(raw) => match select::parse_segments(&raw) {
                 Ok(mut segments) => candidates.append(&mut segments),
                 Err(error) => {
