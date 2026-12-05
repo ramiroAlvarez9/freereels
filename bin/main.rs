@@ -9,6 +9,8 @@ mod theme;
 
 use freereels::app::{self, FfmpegState, Message, Screen, State, Step};
 use freereels::config::ReelDuration;
+use freereels::log::{self, LogLevel};
+use freereels::paths;
 use freereels::pipeline::Progress;
 use freereels::render;
 use freereels::subtitle::{
@@ -79,7 +81,7 @@ fn view(state: &State) -> Element<'_, Message> {
         .style(theme::window_bg)
         .into();
 
-    if state.show_settings_modal() {
+    let with_modals: Element<'_, Message> = if state.show_settings_modal() {
         stack![base, settings_modal(state)]
             .width(Length::Fill)
             .height(Length::Fill)
@@ -91,6 +93,15 @@ fn view(state: &State) -> Element<'_, Message> {
             .into()
     } else {
         base
+    };
+
+    if state.debug_console_open {
+        stack![with_modals, debug_console_modal(state)]
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
+    } else {
+        with_modals
     }
 }
 
@@ -122,6 +133,7 @@ fn toolbar(state: &State, active: Step) -> Element<'_, Message> {
         bar = bar.push(status_badge);
     }
 
+    bar = bar.push(debug_console_icon_button(state));
     bar = bar.push(settings_icon_button(state));
 
     container(bar)
@@ -130,6 +142,27 @@ fn toolbar(state: &State, active: Step) -> Element<'_, Message> {
         .padding([0, 16])
         .align_y(Vertical::Center)
         .into()
+}
+
+fn debug_console_icon_button(state: &State) -> Element<'_, Message> {
+    let icon_color = if log::has_errors() {
+        theme::DANGER
+    } else if state.debug_console_open {
+        theme::ACCENT
+    } else {
+        theme::FG_2
+    };
+    button(
+        container(icons::terminal(15.0, icon_color))
+            .center_x(Length::Fill)
+            .center_y(Length::Fill),
+    )
+    .on_press(Message::ToggleDebugConsole)
+    .width(30)
+    .height(30)
+    .padding(0)
+    .style(theme::icon_btn)
+    .into()
 }
 
 fn settings_icon_button(state: &State) -> Element<'_, Message> {
@@ -303,6 +336,31 @@ fn sidebar(state: &State, active: Step) -> Element<'_, Message> {
     }
 
     items = items.push(space::vertical());
+
+    let term_color = if log::has_errors() {
+        theme::DANGER
+    } else if state.debug_console_open {
+        theme::ACCENT
+    } else {
+        theme::MUTED
+    };
+    let mut console_row = row![
+        icons::terminal(14.0, term_color),
+        step_title("Consola de debug", state.debug_console_open, true),
+    ]
+    .spacing(9)
+    .align_y(Vertical::Center)
+    .width(Length::Fill);
+    if log::has_errors() {
+        console_row = console_row.push(status_dot(theme::DANGER));
+    }
+    items = items.push(
+        button(console_row)
+            .on_press(Message::ToggleDebugConsole)
+            .width(Length::Fill)
+            .padding([7, 9])
+            .style(theme::step_btn(state.debug_console_open)),
+    );
 
     let gear_color = if state.show_settings_modal() {
         theme::ACCENT
@@ -1606,10 +1664,17 @@ fn file_card(name: &str, meta: &str, path: Option<&str>) -> Element<'static, Mes
 
 fn candidates_view(state: &State) -> Element<'_, Message> {
     if state.screen == Screen::FindingCandidates {
-        let stage_title = match state.progress {
-            Some(Progress::Selecting) => "Eligiendo los mejores momentos…",
-            _ => "Transcribiendo video…",
-        };
+        let stage_title = state
+            .progress
+            .map(|p| p.label())
+            .unwrap_or_else(|| "Transcribiendo video…".to_string());
+        let controls = row![
+            secondary_button("Consola de debug", Some(Message::ToggleDebugConsole)),
+            ghost_button("Cancelar", Some(Message::CancelFindCandidates)),
+        ]
+        .spacing(10)
+        .align_y(Vertical::Center);
+
         return container(
             column![
                 icons::loader(24.0, theme::ACCENT, state.spinner_deg),
@@ -1618,12 +1683,12 @@ fn candidates_view(state: &State) -> Element<'_, Message> {
                     .font(theme::FONT_SANS_SEMIBOLD)
                     .color(theme::FG),
                 container(
-                    text("Esto depende de la duración del video. La transcripción se hace una sola vez.")
+                    text("Esto depende de la duración del video. Abrí la consola de debug para seguir cada paso en vivo.")
                         .size(13)
                         .color(theme::MUTED)
                         .align_x(Horizontal::Center),
                 )
-                .max_width(380),
+                .max_width(420),
                 container(
                     progress_bar(0.0..=1.0, app::progress_fraction(state.progress))
                         .length(320)
@@ -1631,6 +1696,7 @@ fn candidates_view(state: &State) -> Element<'_, Message> {
                         .style(theme::progress_style),
                 )
                 .padding([8, 0]),
+                controls,
             ]
             .spacing(10)
             .align_x(Horizontal::Center),
@@ -1650,6 +1716,7 @@ fn candidates_view(state: &State) -> Element<'_, Message> {
                     .can_find_candidates()
                     .then_some(Message::FindCandidates),
             ),
+            secondary_button("Ver consola", Some(Message::ToggleDebugConsole)),
             ghost_button("Cambiar selector", Some(Message::ToggleSelector)),
         ]
         .spacing(8);
@@ -2703,4 +2770,188 @@ fn format_duration(secs: f64) -> String {
     } else {
         format!("{mins:02}:{rem:02}")
     }
+}
+
+// ---------------------------------------------------------------------------
+// Consola de Debug · Modal multiplataforma (macOS & Windows)
+// ---------------------------------------------------------------------------
+
+fn debug_console_modal(state: &State) -> Element<'_, Message> {
+    let entries = log::entries();
+    let subtitle_meta = format!(
+        "v{} · {}/{} · {}",
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        paths::log_file().display()
+    );
+
+    let head = container(
+        row![
+            column![
+                row![
+                    icons::terminal(16.0, theme::ACCENT),
+                    text("Consola de debug")
+                        .size(18)
+                        .font(theme::FONT_SANS_SEMIBOLD)
+                        .color(theme::FG),
+                ]
+                .spacing(9)
+                .align_y(Vertical::Center),
+                text(subtitle_meta)
+                    .size(11)
+                    .font(theme::FONT_MONO)
+                    .color(theme::MUTED),
+            ]
+            .spacing(4)
+            .width(Length::Fill),
+            button(
+                container(icons::x_close(15.0, theme::FG_2))
+                    .center_x(Length::Fill)
+                    .center_y(Length::Fill),
+            )
+            .on_press(Message::CloseDebugConsole)
+            .width(28)
+            .height(28)
+            .padding(0)
+            .style(theme::icon_btn),
+        ]
+        .spacing(12)
+        .align_y(Vertical::Top),
+    )
+    .padding([16, 22]);
+
+    let log_content: Element<'_, Message> = if entries.is_empty() {
+        container(
+            text("Sin eventos registrados en esta sesión.")
+                .size(12)
+                .font(theme::FONT_MONO)
+                .color(theme::MUTED_2),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .center_x(Length::Fill)
+        .center_y(Length::Fill)
+        .into()
+    } else {
+        let mut lines = Column::new().spacing(5).width(Length::Fill);
+        for entry in &entries {
+            let (lvl_color, msg_color) = match entry.level {
+                LogLevel::Info => (theme::ACCENT, theme::FG_2),
+                LogLevel::Warn => (theme::WARNING, theme::FG),
+                LogLevel::Error => (theme::DANGER, theme::DANGER),
+            };
+            let stamp = format!(
+                "{} +{:>5.1}s",
+                entry.timestamp,
+                entry.elapsed_ms as f64 / 1000.0
+            );
+            lines = lines.push(
+                row![
+                    text(stamp)
+                        .size(11)
+                        .font(theme::FONT_MONO)
+                        .color(theme::MUTED_2)
+                        .wrapping(Wrapping::None),
+                    text(format!("{:<5}", entry.level.tag()))
+                        .size(11)
+                        .font(theme::FONT_MONO_MEDIUM)
+                        .color(lvl_color)
+                        .wrapping(Wrapping::None),
+                    text(entry.message.clone())
+                        .size(12)
+                        .font(theme::FONT_MONO)
+                        .color(msg_color)
+                        .width(Length::Fill)
+                        .wrapping(Wrapping::WordOrGlyph),
+                ]
+                .spacing(10)
+                .align_y(Vertical::Top),
+            );
+        }
+        scrollable(container(lines).width(Length::Fill).padding([12, 14]))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .anchor_bottom()
+            .style(theme::scroll_style)
+            .into()
+    };
+
+    let body = container(
+        container(log_content)
+            .width(Length::Fill)
+            .height(400)
+            .style(theme::debug_log_well),
+    )
+    .width(Length::Fill)
+    .padding([14, 22]);
+
+    let foot_left: Element<'_, Message> = if state.debug_logs_copied {
+        row![
+            status_dot(theme::SUCCESS),
+            text("Logs copiados al portapapeles.")
+                .size(12)
+                .color(theme::SUCCESS),
+        ]
+        .spacing(7)
+        .align_y(Vertical::Center)
+        .into()
+    } else {
+        text(format!("{} evento(s) en sesión", entries.len()))
+            .size(12)
+            .font(theme::FONT_MONO)
+            .color(theme::MUTED)
+            .into()
+    };
+
+    let copy_label = if state.debug_logs_copied {
+        "Copiado"
+    } else {
+        "Copiar logs"
+    };
+
+    let foot = container(
+        row![
+            foot_left,
+            space::horizontal(),
+            ghost_button(
+                "Limpiar",
+                (!entries.is_empty()).then_some(Message::ClearDebugLogs),
+            ),
+            secondary_button("Abrir carpeta", Some(Message::OpenLogsFolder)),
+            secondary_button(copy_label, Some(Message::CopyDebugLogs)),
+            primary_button("Cerrar", Some(Message::CloseDebugConsole)),
+        ]
+        .spacing(8)
+        .align_y(Vertical::Center),
+    )
+    .width(Length::Fill)
+    .padding([12, 22]);
+
+    let dialog = opaque(
+        container(column![head, hline(), body, hline(), foot])
+            .max_width(860)
+            .style(theme::modal_sheet),
+    );
+
+    let backdrop = mouse_area(
+        container(space::Space::new())
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .style(theme::modal_backdrop),
+    )
+    .on_press(Message::CloseDebugConsole);
+
+    stack![
+        backdrop,
+        container(dialog)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .padding(24)
+            .center_x(Length::Fill)
+            .center_y(Length::Fill),
+    ]
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .into()
 }

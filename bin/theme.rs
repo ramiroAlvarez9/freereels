@@ -471,6 +471,18 @@ pub fn preview_frame_box(_theme: &Theme) -> container::Style {
     }
 }
 
+pub fn debug_log_well(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(Color::from_rgb8(0x14, 0x14, 0x16))),
+        border: Border {
+            color: SEP,
+            width: 1.0,
+            radius: RADIUS_ROW.into(),
+        },
+        ..container::Style::default()
+    }
+}
+
 pub fn style_preview_stage(_theme: &Theme) -> container::Style {
     container::Style {
         background: Some(Background::Color(Color::from_rgb8(0x10, 0x10, 0x13))),

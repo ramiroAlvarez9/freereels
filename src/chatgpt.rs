@@ -23,6 +23,7 @@
 //! paso de endurecimiento.
 
 use crate::config;
+use crate::log;
 use crate::model::{Segment, Word};
 use crate::select;
 use anyhow::{Context, bail};
@@ -428,7 +429,7 @@ async fn exchange_code(
     verifier: &str,
     redirect_uri: &str,
 ) -> anyhow::Result<TokenResponse> {
-    let response = reqwest::Client::new()
+    let response = http_client(30)
         .post(TOKEN_URL)
         .form(&[
             ("grant_type", "authorization_code"),
@@ -505,7 +506,7 @@ pub fn validate_claims(
 // ---------------------------------------------------------------------------
 
 async fn refresh(session: &mut Session) -> anyhow::Result<()> {
-    let response = reqwest::Client::new()
+    let response = http_client(30)
         .post(TOKEN_URL)
         .form(&[
             ("grant_type", "refresh_token"),
@@ -597,8 +598,17 @@ fn version(slug: &str) -> (u64, u64) {
         .unwrap_or((0, 0))
 }
 
+fn http_client(timeout_secs: u64) -> reqwest::Client {
+    reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(timeout_secs))
+        .http1_only()
+        .build()
+        .expect("failed to build ChatGPT http client")
+}
+
 pub async fn list_models(token: &str) -> anyhow::Result<Vec<Model>> {
-    let response = reqwest::Client::new()
+    let response = http_client(30)
         .get(MODELS_URL)
         .bearer_auth(token)
         .send()
@@ -633,7 +643,7 @@ async fn responses_text(
         "store": false,
         "stream": true
     });
-    let response = reqwest::Client::new()
+    let response = http_client(120)
         .post(RESPONSES_URL)
         .bearer_auth(token)
         .json(&body)
@@ -709,11 +719,22 @@ pub async fn suggest_candidates(
     let system = system_prompt(duration);
     let chunks = select::chunk_transcript(words, 12_000);
     let per_chunk = ((max as f64 / chunks.len().max(1) as f64).ceil() as usize).clamp(1, 6);
+    log::info(format!(
+        "[chatgpt] modelo={model}, {} slice(s), hasta {per_chunk} segmentos/slice",
+        chunks.len()
+    ));
     let mut candidates: Vec<Segment> = Vec::new();
     let mut failures = 0usize;
     let mut last_error = None;
 
-    for chunk in &chunks {
+    for (idx, chunk) in chunks.iter().enumerate() {
+        log::info(format!(
+            "[chatgpt] consultando slice {}/{} ({}–{} ms)…",
+            idx + 1,
+            chunks.len(),
+            chunk.start_ms,
+            chunk.end_ms
+        ));
         let user = format!(
             "Slice: {}–{} ms. Return at most {} segments ({}) from THIS slice only.\n\n{}",
             chunk.start_ms,
@@ -726,11 +747,21 @@ pub async fn suggest_candidates(
             Ok(raw) => match select::parse_segments(&raw) {
                 Ok(mut segments) => candidates.append(&mut segments),
                 Err(error) => {
+                    log::warn(format!(
+                        "[chatgpt] slice {}/{} devolvió JSON inválido: {error:#}",
+                        idx + 1,
+                        chunks.len()
+                    ));
                     failures += 1;
                     last_error = Some(error);
                 }
             },
             Err(error) => {
+                log::warn(format!(
+                    "[chatgpt] slice {}/{} falló: {error:#}",
+                    idx + 1,
+                    chunks.len()
+                ));
                 failures += 1;
                 last_error = Some(error);
             }
@@ -745,10 +776,10 @@ pub async fn suggest_candidates(
             .unwrap_or_else(|| anyhow::anyhow!("ChatGPT no devolvió segmentos utilizables")));
     }
     if failures > 0 {
-        eprintln!(
-            "advertencia: {failures}/{} slices no devolvieron candidatos válidos",
+        log::warn(format!(
+            "[chatgpt] {failures}/{} slices no devolvieron candidatos válidos",
             chunks.len()
-        );
+        ));
     }
     Ok(Suggested { model, candidates })
 }

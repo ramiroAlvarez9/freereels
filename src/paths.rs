@@ -120,6 +120,11 @@ pub fn settings_file() -> PathBuf {
     data_dir().join("settings.json")
 }
 
+/// Archivo de log de diagnóstico persistente (`freereels.log`).
+pub fn log_file() -> PathBuf {
+    data_dir().join("freereels.log")
+}
+
 pub fn clips_dir() -> PathBuf {
     data_dir().join("clips")
 }

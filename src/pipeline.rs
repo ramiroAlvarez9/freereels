@@ -12,12 +12,13 @@
 use crate::chatgpt;
 use crate::config::{LlmProvider, ReelDuration};
 use crate::ffmpeg;
+use crate::log;
 use crate::model::{Clip, Segment, Word};
 use crate::paths;
 use crate::render::{self, RenderRequest};
 use crate::select;
 use crate::subtitle::CaptionStyle;
-use crate::transcribe::Transcriber;
+use crate::transcribe::{TranscribeStep, Transcriber};
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -36,6 +37,7 @@ pub const METADATA_SCHEMA: u32 = 3;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Progress {
     Transcribing,
+    TranscribingStep(TranscribeStep),
     Selecting,
     Rendering { done: usize, total: usize },
     Finished { clips: usize },
@@ -45,6 +47,30 @@ impl Progress {
     pub fn label(&self) -> String {
         match self {
             Progress::Transcribing => "Transcribiendo…".to_string(),
+            Progress::TranscribingStep(TranscribeStep::ExtractingAudio) => {
+                "Extrayendo audio del video…".to_string()
+            }
+            Progress::TranscribingStep(TranscribeStep::Uploading { bytes }) => {
+                let mb = *bytes as f64 / (1024.0 * 1024.0);
+                if mb >= 0.1 {
+                    format!("Subiendo audio a AssemblyAI ({mb:.1} MB)…")
+                } else {
+                    format!(
+                        "Subiendo audio a AssemblyAI ({} KB)…",
+                        (*bytes / 1024).max(1)
+                    )
+                }
+            }
+            Progress::TranscribingStep(TranscribeStep::Submitting) => {
+                "Iniciando transcripción en AssemblyAI…".to_string()
+            }
+            Progress::TranscribingStep(TranscribeStep::Polling {
+                queued,
+                elapsed_secs,
+            }) => {
+                let stage = if *queued { "en cola" } else { "procesando" };
+                format!("Transcribiendo en AssemblyAI · {stage} ({elapsed_secs}s)…")
+            }
             Progress::Selecting => "Buscando clips candidatos…".to_string(),
             Progress::Rendering { done, total } => format!("Renderizando clip {done} de {total}…"),
             Progress::Finished { clips } => format!("Listo: {clips} clip(s) generados."),
@@ -263,6 +289,13 @@ impl Pipeline {
         }
 
         let source_duration_secs = self.probe_duration(source).await?;
+        log::info(format!(
+            "[pipeline] preparando {} (duración {:.1}s, selector={}, rango={})",
+            source.display(),
+            source_duration_secs,
+            self.selection.label(),
+            self.reel_duration.label()
+        ));
 
         on_progress(Progress::Transcribing);
         let fingerprint = if self.cache_dir.is_some() {
@@ -277,11 +310,18 @@ impl Pipeline {
         };
 
         let words = if let Some(words) = cached_words {
+            log::info(format!(
+                "[pipeline] transcript recuperado del caché local ({} palabras)",
+                words.len()
+            ));
             words
         } else {
             let transcribed = self
                 .transcriber
-                .transcribe(source)
+                .transcribe_with_progress(
+                    source,
+                    Box::new(|step| on_progress(Progress::TranscribingStep(step))),
+                )
                 .await
                 .with_context(|| format!("no se pudo transcribir {}", source.display()))?;
             if let (Some(dir), Some(fp)) = (&self.cache_dir, &fingerprint) {
@@ -297,6 +337,11 @@ impl Pipeline {
         }
 
         on_progress(Progress::Selecting);
+        log::info(format!(
+            "[pipeline] seleccionando candidatos sobre {} palabras con {}…",
+            words.len(),
+            self.selection.label()
+        ));
         let source_duration_ms = (source_duration_secs * 1000.0).round() as u64;
         let (model, segments) = self
             .selection
@@ -312,6 +357,14 @@ impl Pipeline {
                 words.len()
             );
         }
+        log::info(format!(
+            "[pipeline] {} candidato(s) listos{}",
+            candidates.len(),
+            model
+                .as_deref()
+                .map(|m| format!(" (modelo {m})"))
+                .unwrap_or_default()
+        ));
 
         Ok(Prepared {
             source_duration_secs,
@@ -405,6 +458,13 @@ pub async fn render_selected(
 
     for (index, segment) in chosen.iter().enumerate() {
         let out = out_dir.join(paths::clip_filename(index, &segment.title));
+        log::info(format!(
+            "[render] clip {}/{total}: {} ({}–{} ms)",
+            index + 1,
+            out.display(),
+            segment.start_ms,
+            segment.end_ms
+        ));
         let receipt = render_one(ffmpeg, style, source, segment, Arc::clone(&words), &out).await?;
         clips.push(Clip {
             path: receipt.path.display().to_string(),

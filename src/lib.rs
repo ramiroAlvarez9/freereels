@@ -14,6 +14,7 @@ pub mod chatgpt;
 pub mod config;
 pub mod face;
 pub mod ffmpeg;
+pub mod log;
 pub mod model;
 pub mod paths;
 pub mod pipeline;

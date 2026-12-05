@@ -9,6 +9,7 @@
 //! usan [`Fixture`], que devuelve las palabras ya resueltas.
 
 use crate::ffmpeg;
+use crate::log;
 use crate::model::Word;
 use anyhow::Context;
 use std::future::Future;
@@ -58,6 +59,16 @@ pub fn parse_transcript(json: &str) -> anyhow::Result<Vec<Word>> {
     Ok(response.words.unwrap_or_default())
 }
 
+/// Sub-etapas concretas de la transcripción para mostrar progreso en vivo en la
+/// UI y saber exactamente en qué punto está trabajando (o esperando) la app.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TranscribeStep {
+    ExtractingAudio,
+    Uploading { bytes: u64 },
+    Submitting,
+    Polling { queued: bool, elapsed_secs: u64 },
+}
+
 /// De dónde salen las palabras del video.
 ///
 /// El futuro se devuelve boxeado (en vez de `async fn` en el trait) para que
@@ -69,6 +80,14 @@ pub trait Transcriber: Send + Sync {
         &'a self,
         path: &'a Path,
     ) -> Pin<Box<dyn Future<Output = anyhow::Result<Vec<Word>>> + Send + 'a>>;
+
+    fn transcribe_with_progress<'a>(
+        &'a self,
+        path: &'a Path,
+        _on_step: Box<dyn FnMut(TranscribeStep) + Send + 'a>,
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<Vec<Word>>> + Send + 'a>> {
+        self.transcribe(path)
+    }
 }
 
 /// Transcriptor real: extrae el audio, lo sube y consulta AssemblyAI.
@@ -94,10 +113,25 @@ impl Transcriber for AssemblyAi {
         &'a self,
         path: &'a Path,
     ) -> Pin<Box<dyn Future<Output = anyhow::Result<Vec<Word>>> + Send + 'a>> {
+        self.transcribe_with_progress(path, Box::new(|_| {}))
+    }
+
+    fn transcribe_with_progress<'a>(
+        &'a self,
+        path: &'a Path,
+        mut on_step: Box<dyn FnMut(TranscribeStep) + Send + 'a>,
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<Vec<Word>>> + Send + 'a>> {
         Box::pin(async move {
+            on_step(TranscribeStep::ExtractingAudio);
             let temp = tempfile::tempdir().context("no se pudo crear el temporal del audio")?;
             let audio_path = temp.path().join("audio.m4a");
 
+            log::info(format!(
+                "[transcribe] extrayendo audio con ffmpeg: {} -> {}",
+                path.display(),
+                audio_path.display()
+            ));
+            let t_extract = Instant::now();
             let ffmpeg = self.ffmpeg.clone();
             let source = path.to_path_buf();
             let audio = audio_path.clone();
@@ -108,11 +142,32 @@ impl Transcriber for AssemblyAi {
             let bytes = tokio::fs::read(&audio_path)
                 .await
                 .with_context(|| format!("no se pudo leer {}", audio_path.display()))?;
+            let byte_len = bytes.len() as u64;
+            log::info(format!(
+                "[transcribe] audio extraído en {:.1}s ({:.2} MB)",
+                t_extract.elapsed().as_secs_f64(),
+                byte_len as f64 / (1024.0 * 1024.0)
+            ));
 
+            on_step(TranscribeStep::Uploading { bytes: byte_len });
             let client = client();
+            let t_upload = Instant::now();
+            log::info(format!(
+                "[transcribe] subiendo {:.2} MB a {BASE}/upload (HTTP/1.1, connect_timeout=15s, timeout=180s)…",
+                byte_len as f64 / (1024.0 * 1024.0)
+            ));
             let audio_url = upload(&client, &self.key, bytes).await?;
+            log::info(format!(
+                "[transcribe] subida completada en {:.1}s",
+                t_upload.elapsed().as_secs_f64()
+            ));
+
+            on_step(TranscribeStep::Submitting);
+            log::info("[transcribe] creando job en AssemblyAI (/v2/transcript)…");
             let id = submit(&client, &self.key, &audio_url).await?;
-            poll(&client, &self.key, &id).await
+            log::info(format!("[transcribe] job aceptado por AssemblyAI: id={id}"));
+
+            poll(&client, &self.key, &id, &mut *on_step).await
         })
     }
 }
@@ -137,8 +192,13 @@ impl Transcriber for Fixture {
 }
 
 fn client() -> reqwest::Client {
+    // `http1_only()` + `connect_timeout(15s)`: en Windows nativo (`schannel`),
+    // negociar HTTP/2 contra Cloudflare con un POST grande de audio puede quedar
+    // bloqueado por ventana de flujo, y una ruta IPv6 rota cuelga el SYN sin tope.
     reqwest::Client::builder()
-        .timeout(Duration::from_secs(600))
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(30))
+        .http1_only()
         .build()
         .expect("failed to build http client")
 }
@@ -163,9 +223,9 @@ async fn upload_to(
         .post(format!("{base}/upload"))
         .header("authorization", key)
         .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
-        // Un audio de 2 h son ~60-100 MB: con el timeout global de 10 min, una
-        // conexión lenta lo corta a mitad de subida.
-        .timeout(Duration::from_secs(30 * 60))
+        // 3 minutos alcanzan para subir un m4a mono 64 kbps de varias horas; si
+        // la conexión se corta a mitad, fallamos rápido en vez de esperar 30 min.
+        .timeout(Duration::from_secs(180))
         .body(bytes)
         .send()
         .await
@@ -190,30 +250,82 @@ async fn submit(client: &reqwest::Client, key: &str, audio_url: &str) -> anyhow:
 }
 
 /// Poll until the job finishes and return word-level timestamps.
-async fn poll(client: &reqwest::Client, key: &str, id: &str) -> anyhow::Result<Vec<Word>> {
-    let deadline = Instant::now() + POLL_TIMEOUT;
+async fn poll(
+    client: &reqwest::Client,
+    key: &str,
+    id: &str,
+    on_step: &mut (dyn FnMut(TranscribeStep) + Send),
+) -> anyhow::Result<Vec<Word>> {
+    let started = Instant::now();
+    let deadline = started + POLL_TIMEOUT;
+    let mut last_status = String::new();
+    let mut last_heartbeat_secs = 0u64;
+    let mut transient_failures = 0u32;
 
     loop {
-        let resp = client
+        let elapsed_secs = started.elapsed().as_secs();
+        let send_res = client
             .get(format!("{BASE}/transcript/{id}"))
             .header("authorization", key)
             .send()
-            .await
-            .context("no se pudo consultar el estado de la transcripción")?;
+            .await;
+
+        let resp = match send_res {
+            Ok(resp) => {
+                transient_failures = 0;
+                resp
+            }
+            Err(err) if transient_failures < 3 => {
+                transient_failures += 1;
+                log::warn(format!(
+                    "[transcribe] fallo transitorio consultando {id} (intento {transient_failures}/3): {err}"
+                ));
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                continue;
+            }
+            Err(err) => {
+                return Err(err).context("no se pudo consultar el estado de la transcripción");
+            }
+        };
 
         let resp: TranscriptResponse = read_json(resp, "la consulta del transcript").await?;
 
         match resp.status.as_str() {
-            "completed" => return Ok(resp.words.unwrap_or_default()),
-            "error" => anyhow::bail!("{}", transcript_failure(&resp)),
-            _ if Instant::now() >= deadline => {
+            "completed" => {
+                let words = resp.words.unwrap_or_default();
+                log::info(format!(
+                    "[transcribe] transcripción {id} completada en {elapsed_secs}s ({} palabras)",
+                    words.len()
+                ));
+                return Ok(words);
+            }
+            "error" => {
+                let msg = transcript_failure(&resp);
+                log::error(format!("[transcribe] {msg}"));
+                anyhow::bail!("{msg}");
+            }
+            status if Instant::now() >= deadline => {
                 anyhow::bail!(
-                    "AssemblyAI no terminó la transcripción en {} horas (estado: {}). Reintentá más tarde.",
+                    "AssemblyAI no terminó la transcripción en {} horas (estado: {status}). Reintentá más tarde.",
                     POLL_TIMEOUT.as_secs() / 3600,
-                    resp.status
                 )
             }
-            _ => tokio::time::sleep(Duration::from_secs(3)).await,
+            status => {
+                let queued = status == "queued";
+                on_step(TranscribeStep::Polling {
+                    queued,
+                    elapsed_secs,
+                });
+                if status != last_status || elapsed_secs >= last_heartbeat_secs + 15 {
+                    log::info(format!(
+                        "[transcribe] AssemblyAI estado={status} ({elapsed_secs}s)"
+                    ));
+                    last_status.clear();
+                    last_status.push_str(status);
+                    last_heartbeat_secs = elapsed_secs;
+                }
+                tokio::time::sleep(Duration::from_secs(3)).await;
+            }
         }
     }
 }

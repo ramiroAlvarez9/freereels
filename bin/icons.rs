@@ -115,6 +115,13 @@ static PENCIL: LazyLock<svg::Handle> = LazyLock::new(|| {
     )
 });
 
+static TERMINAL: LazyLock<svg::Handle> = LazyLock::new(|| {
+    svg::Handle::from_memory(
+        br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>"#
+            .as_slice(),
+    )
+});
+
 fn render_icon(handle: &svg::Handle, size: f32, color: Color) -> Svg<'static, Theme> {
     svg(handle.clone())
         .width(size)
@@ -181,4 +188,8 @@ pub fn copy(size: f32, color: Color) -> Svg<'static, Theme> {
 
 pub fn pencil(size: f32, color: Color) -> Svg<'static, Theme> {
     render_icon(&PENCIL, size, color)
+}
+
+pub fn terminal(size: f32, color: Color) -> Svg<'static, Theme> {
+    render_icon(&TERMINAL, size, color)
 }

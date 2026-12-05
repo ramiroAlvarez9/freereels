@@ -10,6 +10,7 @@
 use crate::chatgpt::{self, Account};
 use crate::config::{self, ReelDuration, SecretId, SecretStore};
 use crate::ffmpeg;
+use crate::log;
 use crate::model::{Clip, JobStatus, Segment, Word};
 use crate::paths;
 use crate::pipeline::{self, Pipeline, Prepared, Progress, RunMetadata, Selection};
@@ -18,7 +19,7 @@ use crate::subtitle::{
     CaptionPreset, CaptionStyle, TITLE_FONT_SIZE_DEFAULT, TITLE_FONT_SIZE_MAX, TITLE_FONT_SIZE_MIN,
     TitlePosition,
 };
-use crate::transcribe::AssemblyAi;
+use crate::transcribe::{AssemblyAi, TranscribeStep};
 use iced::Task;
 use std::path::{Path, PathBuf};
 
@@ -143,6 +144,8 @@ pub enum Message {
     SourceAnalyzed(Result<SourceInfo, String>),
     /// Transcribir y proponer candidatos.
     FindCandidates,
+    /// Cancelar la transcripción o búsqueda de candidatos en curso.
+    CancelFindCandidates,
     CandidatesReady(Result<Prepared, String>),
     ToggleCandidate(usize),
     SelectAllCandidates,
@@ -204,6 +207,12 @@ pub enum Message {
     CancelEditKey,
     OpenSettings,
     CloseSettings,
+    /// Abrir o cerrar la consola de debug integrada (idéntica en macOS y Windows).
+    ToggleDebugConsole,
+    CloseDebugConsole,
+    CopyDebugLogs,
+    ClearDebugLogs,
+    OpenLogsFolder,
     Navigate(Step),
     OpenClipsFolder,
     FolderOpened(Result<(), String>),
@@ -287,6 +296,8 @@ pub struct State {
     pub candidates: Vec<Candidate>,
     /// Índice del candidato cuyo preview se está reproduciendo ahora mismo.
     pub playing_candidate: Option<usize>,
+    /// Handle que aborta la tarea de preparación/transcripción si el usuario cancela.
+    prepare_task: Option<iced::task::Handle>,
     /// Handle que aborta la tarea de preview al pausar o cambiar de pantalla.
     preview_task: Option<iced::task::Handle>,
     /// Índice del último candidato cuya transcripción se copió al portapapeles.
@@ -332,6 +343,10 @@ pub struct State {
     spinner_last_tick: Option<iced::time::Instant>,
     /// Si el usuario abrió el pop-up de Configuración manualmente con el icono.
     pub settings_open: bool,
+    /// Si está abierta la consola de debug integrada.
+    pub debug_console_open: bool,
+    /// Si se acaban de copiar los logs al portapapeles.
+    pub debug_logs_copied: bool,
     /// Si el chequeo inicial de la key ya terminó (evita flashear el pop-up en el frame 0).
     key_checked: bool,
 }
@@ -606,6 +621,14 @@ impl State {
 /// Sin esto la app arranca en `Setup` y **nunca** dispara `Boot`: la pantalla
 /// queda en "ffmpeg sin verificar" para siempre.
 pub fn boot() -> (State, Task<Message>) {
+    log::init();
+    log::info(format!(
+        "[boot] FreeReels v{} ({}/{}) · data_dir={}",
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        paths::data_dir().display()
+    ));
     let mut state = State::default();
     let task = update(&mut state, Message::Boot);
     (state, task)
@@ -647,12 +670,19 @@ pub fn update(state: &mut State, message: Message) -> Task<Message> {
         Message::KeyRefreshed(key) => {
             state.key_checked = true;
             state.has_assemblyai_key = key.is_some();
+            log::info(match &key {
+                Some(k) => format!("[config] key de AssemblyAI presente (largo={})", k.len()),
+                None => "[config] key de AssemblyAI no configurada".to_string(),
+            });
             state.assemblyai_key = key.map(ApiKey::new);
             apply_readiness(state);
             Task::none()
         }
         Message::ChatGptRefreshed(session) => {
             state.chatgpt = session.as_ref().map(Account::from_session);
+            if let Some(acc) = &state.chatgpt {
+                log::info(format!("[config] sesión de ChatGPT activa ({})", acc.label));
+            }
             set_use_chatgpt_instant(state, state.chatgpt.is_some());
             state.chatgpt_session = session;
             Task::none()
@@ -682,16 +712,25 @@ pub fn update(state: &mut State, message: Message) -> Task<Message> {
                     // No dejamos la key en la memoria de la UI más de lo necesario.
                     state.key_input.clear();
                     state.status = "Key guardada en el keychain.".to_string();
+                    log::info("[config] key de AssemblyAI guardada correctamente");
                 }
                 Err(err) => {
                     state.key_error = Some(err.clone());
                     state.status = format!("No se pudo guardar la key: {err}");
+                    log::error(format!("[config] error guardando key de AssemblyAI: {err}"));
                 }
             }
             apply_readiness(state);
             Task::none()
         }
         Message::FfmpegChecked(ffmpeg) => {
+            match &*ffmpeg {
+                FfmpegState::Ready { path } => log::info(format!("[ffmpeg] listo: {path}")),
+                FfmpegState::Broken { message } => {
+                    log::error(format!("[ffmpeg] no disponible: {message}"))
+                }
+                _ => {}
+            }
             state.ffmpeg = *ffmpeg;
             apply_readiness(state);
             Task::none()
@@ -739,12 +778,18 @@ pub fn update(state: &mut State, message: Message) -> Task<Message> {
             state.step_override = None;
             state.screen = Screen::Analyzing;
             state.status = "Analizando video…".to_string();
+            log::info(format!("[video] analizando archivo: {path}"));
             Task::perform(analyze_source(PathBuf::from(path)), Message::SourceAnalyzed)
         }
         Message::SourceAnalyzed(result) => {
             state.step_override = None;
             match result {
                 Ok(info) => {
+                    log::info(format!(
+                        "[video] listo: {} ({:.1}s)",
+                        info.crop_summary(),
+                        info.duration_secs
+                    ));
                     state.source_error = None;
                     state.status = format!(
                         "Video listo. {} — buscá los candidatos.",
@@ -754,6 +799,7 @@ pub fn update(state: &mut State, message: Message) -> Task<Message> {
                     state.screen = Screen::SourceReady;
                 }
                 Err(err) => {
+                    log::error(format!("[video] no se pudo analizar: {err}"));
                     state.source_error = Some(err.clone());
                     state.status = format!("No se pudo leer el video: {err}");
                     state.source = None;
@@ -787,7 +833,7 @@ pub fn update(state: &mut State, message: Message) -> Task<Message> {
             reset_candidates(state);
 
             let (sender, receiver) = iced::futures::channel::mpsc::unbounded();
-            Task::batch([
+            let task = Task::batch([
                 Task::perform(
                     run_prepare(
                         source.path,
@@ -804,9 +850,25 @@ pub fn update(state: &mut State, message: Message) -> Task<Message> {
                     Message::CandidatesReady,
                 ),
                 Task::stream(receiver).map(Message::PipelineProgress),
-            ])
+            ]);
+            let (abortable, handle) = Task::abortable(task);
+            state.prepare_task = Some(handle.abort_on_drop());
+            abortable
+        }
+        Message::CancelFindCandidates => {
+            state.prepare_task = None;
+            if state.screen == Screen::FindingCandidates {
+                state.progress = None;
+                state.job_status = None;
+                state.step_override = None;
+                state.screen = Screen::SourceReady;
+                state.status = "Transcripción cancelada.".to_string();
+                log::warn("[pipeline] transcripción cancelada manualmente por el usuario");
+            }
+            Task::none()
         }
         Message::CandidatesReady(result) => {
+            state.prepare_task = None;
             stop_preview(state);
             state.copied_candidate = None;
             match result {
@@ -861,6 +923,7 @@ pub fn update(state: &mut State, message: Message) -> Task<Message> {
                     }
                 }
                 Err(err) => {
+                    log::error(format!("[pipeline] falló búsqueda de candidatos: {err}"));
                     // Volvemos a SourceReady: no hace falta reanalizar el video.
                     // Si el intento usó ChatGPT, descartamos la copia en memoria:
                     // el refresh token pudo haber rotado y quedar viejo.
@@ -1048,6 +1111,11 @@ pub fn update(state: &mut State, message: Message) -> Task<Message> {
         Message::RenderDone(result) => {
             match result {
                 Ok(metadata) => {
+                    log::info(format!(
+                        "[render] completado: {} clip(s) en {}",
+                        metadata.clips.len(),
+                        output_dir()
+                    ));
                     state.clips = metadata.clips;
                     state.render_error = None;
                     state.step_override = None;
@@ -1059,6 +1127,7 @@ pub fn update(state: &mut State, message: Message) -> Task<Message> {
                     state.screen = Screen::Done;
                 }
                 Err(err) => {
+                    log::error(format!("[render] falló render: {err}"));
                     // El transcript ya está pago: volvemos a la lista de
                     // candidatos para reintentar sin transcribir de nuevo.
                     state.render_error = Some(err.clone());
@@ -1277,6 +1346,31 @@ pub fn update(state: &mut State, message: Message) -> Task<Message> {
             }
             Task::none()
         }
+        Message::ToggleDebugConsole => {
+            state.debug_console_open = !state.debug_console_open;
+            state.debug_logs_copied = false;
+            Task::none()
+        }
+        Message::CloseDebugConsole => {
+            state.debug_console_open = false;
+            state.debug_logs_copied = false;
+            Task::none()
+        }
+        Message::CopyDebugLogs => {
+            state.debug_logs_copied = true;
+            iced::clipboard::write(log::export_text())
+        }
+        Message::ClearDebugLogs => {
+            log::clear_memory();
+            state.debug_logs_copied = false;
+            Task::none()
+        }
+        Message::OpenLogsFolder => {
+            let dir = paths::data_dir();
+            let _ = paths::ensure_dir(&dir);
+            state.status = format!("Abriendo {}…", dir.display());
+            Task::perform(open_dir(dir), Message::FolderOpened)
+        }
         Message::Navigate(step) => {
             if state.step_enabled(step) {
                 stop_preview(state);
@@ -1316,6 +1410,7 @@ pub fn update(state: &mut State, message: Message) -> Task<Message> {
 
 /// Borra todo lo que depende de la fuente elegida.
 fn reset_analysis(state: &mut State) {
+    state.prepare_task = None;
     state.prepared = None;
     state.candidates_error = None;
     state.render_error = None;
@@ -1558,7 +1653,7 @@ pub fn output_dir() -> String {
 /// Etapa de la pipeline → estado del job (el que muestra la UI).
 fn job_status_for(progress: Progress) -> JobStatus {
     match progress {
-        Progress::Transcribing => JobStatus::Transcribing,
+        Progress::Transcribing | Progress::TranscribingStep(_) => JobStatus::Transcribing,
         Progress::Selecting => JobStatus::Selecting,
         Progress::Rendering { .. } => JobStatus::Rendering,
         Progress::Finished { .. } => JobStatus::Completed,
@@ -1570,6 +1665,11 @@ pub fn progress_fraction(progress: Option<Progress>) -> f32 {
     match progress {
         None => 0.0,
         Some(Progress::Transcribing) => 0.05,
+        Some(Progress::TranscribingStep(TranscribeStep::ExtractingAudio)) => 0.06,
+        Some(Progress::TranscribingStep(TranscribeStep::Uploading { .. })) => 0.09,
+        Some(Progress::TranscribingStep(TranscribeStep::Submitting)) => 0.11,
+        Some(Progress::TranscribingStep(TranscribeStep::Polling { queued: true, .. })) => 0.12,
+        Some(Progress::TranscribingStep(TranscribeStep::Polling { queued: false, .. })) => 0.14,
         Some(Progress::Selecting) => 0.15,
         Some(Progress::Rendering { done, total }) => {
             if total == 0 {
@@ -2868,5 +2968,38 @@ mod tests {
 
         send(&mut state, Message::CloseStyleEditor);
         assert!(!state.style_editor_open);
+    }
+
+    #[test]
+    fn debug_console_toggles_and_cancel_find_candidates_returns_to_source_ready() {
+        let mut state = state_with_candidates();
+        state.screen = Screen::SourceReady;
+
+        send(&mut state, Message::ToggleDebugConsole);
+        assert!(state.debug_console_open);
+        send(&mut state, Message::CopyDebugLogs);
+        assert!(state.debug_logs_copied);
+        send(&mut state, Message::CloseDebugConsole);
+        assert!(!state.debug_console_open);
+        assert!(!state.debug_logs_copied);
+
+        // Iniciar transcripción y cancelarla devuelve el estado a SourceReady sin colgar la UI.
+        send(&mut state, Message::FindCandidates);
+        assert_eq!(state.screen, Screen::FindingCandidates);
+        send(
+            &mut state,
+            Message::PipelineProgress(Progress::TranscribingStep(TranscribeStep::Uploading {
+                bytes: 4 * 1024 * 1024,
+            })),
+        );
+        assert!(state.status.contains("Subiendo audio"));
+        assert!(
+            progress_fraction(state.progress) > progress_fraction(Some(Progress::Transcribing))
+                && progress_fraction(state.progress) < progress_fraction(Some(Progress::Selecting))
+        );
+
+        send(&mut state, Message::CancelFindCandidates);
+        assert_eq!(state.screen, Screen::SourceReady);
+        assert!(state.progress.is_none());
     }
 }
