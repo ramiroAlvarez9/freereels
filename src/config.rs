@@ -201,20 +201,90 @@ fn set_secret(user: &str, value: &str) -> Result<(), keyring::Error> {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Keychain;
 
+/// Prefijo del valor "índice" cuando un secreto se guarda partido en trozos.
+const CHUNK_HEADER: &str = "freereels-chunks:";
+/// Caracteres por trozo. El Credential Manager de Windows limita el blob a
+/// 2560 bytes y `keyring` lo guarda en UTF-16 (2 bytes por unidad): la sesión
+/// de ChatGPT (id/access/refresh token) lo supera y `set_password` falla con
+/// `TooLong`. 1000 caracteres ASCII = 2000 bytes, con margen.
+const CHUNK_CHARS: usize = 1000;
+
+/// Parte un valor en trozos de a lo sumo `CHUNK_CHARS` caracteres (`None` si
+/// entra en una sola entrada).
+fn split_chunks(value: &str) -> Option<Vec<String>> {
+    let chars: Vec<char> = value.chars().collect();
+    if chars.len() <= CHUNK_CHARS && !value.starts_with(CHUNK_HEADER) {
+        return None;
+    }
+    Some(
+        chars
+            .chunks(CHUNK_CHARS)
+            .map(|c| c.iter().collect())
+            .collect(),
+    )
+}
+
+fn parse_chunk_header(value: &str) -> Option<usize> {
+    value.strip_prefix(CHUNK_HEADER)?.parse().ok()
+}
+
+fn chunk_user(user: &str, index: usize) -> String {
+    format!("{user}#{index}")
+}
+
+fn delete_entry(user: &str) -> Result<(), keyring::Error> {
+    match entry(user)?.delete_credential() {
+        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+fn delete_chunks(user: &str) -> Result<(), keyring::Error> {
+    if let Some(count) = get_secret(user)?.as_deref().and_then(parse_chunk_header) {
+        for index in 0..count {
+            delete_entry(&chunk_user(user, index))?;
+        }
+    }
+    Ok(())
+}
+
 impl SecretStore for Keychain {
     fn get(&self, id: SecretId) -> Result<Option<String>, keyring::Error> {
-        get_secret(id.as_str())
+        let user = id.as_str();
+        let Some(value) = get_secret(user)? else {
+            return Ok(None);
+        };
+        let Some(count) = parse_chunk_header(&value) else {
+            return Ok(Some(value));
+        };
+        let mut joined = String::new();
+        for index in 0..count {
+            match get_secret(&chunk_user(user, index))? {
+                Some(part) => joined.push_str(&part),
+                // Trozo faltante: el secreto está corrupto, se trata como ausente.
+                None => return Ok(None),
+            }
+        }
+        Ok(Some(joined))
     }
 
     fn set(&self, id: SecretId, value: &str) -> Result<(), keyring::Error> {
-        set_secret(id.as_str(), value)
+        let user = id.as_str();
+        delete_chunks(user)?;
+        match split_chunks(value) {
+            None => set_secret(user, value),
+            Some(parts) => {
+                for (index, part) in parts.iter().enumerate() {
+                    set_secret(&chunk_user(user, index), part)?;
+                }
+                set_secret(user, &format!("{CHUNK_HEADER}{}", parts.len()))
+            }
+        }
     }
 
     fn delete(&self, id: SecretId) -> Result<(), keyring::Error> {
-        match entry(id.as_str())?.delete_credential() {
-            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-            Err(err) => Err(err),
-        }
+        delete_chunks(id.as_str())?;
+        delete_entry(id.as_str())
     }
 }
 
@@ -418,6 +488,18 @@ pub fn set_chatgpt_host(value: &str) -> Result<(), keyring::Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_secrets_are_split_under_the_windows_blob_limit() {
+        assert_eq!(split_chunks("short"), None);
+        let long = "x".repeat(CHUNK_CHARS * 2 + 5);
+        let parts = split_chunks(&long).unwrap();
+        assert_eq!(parts.len(), 3);
+        assert!(parts.iter().all(|p| p.encode_utf16().count() * 2 <= 2560));
+        assert_eq!(parts.concat(), long);
+        assert_eq!(parse_chunk_header("freereels-chunks:3"), Some(3));
+        assert_eq!(parse_chunk_header("sk-abc"), None);
+    }
 
     #[test]
     fn memory_store_roundtrips_and_deletes() {

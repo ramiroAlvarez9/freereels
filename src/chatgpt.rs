@@ -142,6 +142,7 @@ pub fn load_session() -> Option<Session> {
 
 pub fn save_session(session: &Session) -> anyhow::Result<()> {
     let json = serde_json::to_string(session).context("no se pudo serializar la sesión")?;
+    crate::log::info(format!("[chatgpt] guardando sesión ({} bytes)", json.len()));
     config::set_chatgpt_session(&json).context("no se pudo guardar la sesión en el keychain")?;
     Ok(())
 }
@@ -300,6 +301,7 @@ pub async fn sign_in() -> anyhow::Result<Session> {
         tokio::task::spawn_blocking(move || wait_for_callback(listener, &expected_state))
             .await
             .context("la espera del callback se cortó")??;
+    crate::log::info("[chatgpt] callback recibido del navegador");
 
     if let Some(error) = callback.error {
         bail!("autorización rechazada o cancelada: {error}");
@@ -323,7 +325,9 @@ pub async fn sign_in() -> anyhow::Result<Session> {
         bail!("OpenAI devolvió un client_id distinto al registrado para esta cuenta");
     }
 
+    crate::log::info("[chatgpt] canjeando el código por tokens…");
     let tokens = exchange_code(&client_id, &code, &verifier, &redirect_uri).await?;
+    crate::log::info("[chatgpt] tokens recibidos");
     let id_token = tokens
         .id_token
         .clone()

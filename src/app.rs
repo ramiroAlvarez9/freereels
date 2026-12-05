@@ -338,6 +338,8 @@ pub struct State {
     pub use_chatgpt_progress: f32,
     use_chatgpt_anim: Option<(f32, f32, iced::time::Instant)>,
     pub signing_in: bool,
+    /// Último error al conectar ChatGPT, para mostrarlo en Configuración.
+    pub chatgpt_error: Option<String>,
     /// Ángulo en grados (`0.0..360.0`) para girar el spinner de carga.
     pub spinner_deg: f32,
     spinner_last_tick: Option<iced::time::Instant>,
@@ -1155,6 +1157,8 @@ pub fn update(state: &mut State, message: Message) -> Task<Message> {
                 return Task::none();
             }
             state.signing_in = true;
+            state.chatgpt_error = None;
+            log::info("[chatgpt] iniciando login en el navegador");
             state.status =
                 "Esperando la autorización en el navegador… completá el login y volvé.".to_string();
             Task::perform(sign_in_chatgpt(), Message::SignInFinished)
@@ -1164,13 +1168,16 @@ pub fn update(state: &mut State, message: Message) -> Task<Message> {
             match result {
                 Ok(session) => {
                     let account = Account::from_session(&session);
+                    log::info(format!("[chatgpt] conectado como {}", account.label));
                     state.status = format!("✅ ChatGPT conectado como {}.", account.label);
                     state.chatgpt = Some(account);
                     state.chatgpt_session = Some(session);
                     set_use_chatgpt_instant(state, true);
                 }
                 Err(err) => {
+                    log::error(format!("[chatgpt] login falló: {err}"));
                     state.status = format!("❌ No se pudo conectar con ChatGPT: {err}");
+                    state.chatgpt_error = Some(err);
                 }
             }
             Task::none()

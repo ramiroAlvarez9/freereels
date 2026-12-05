@@ -1422,6 +1422,15 @@ fn setup_chatgpt_item(state: &State) -> Element<'_, Message> {
                 text("Mejora la selección de candidatos con tu suscripción.")
                     .size(13)
                     .color(theme::MUTED),
+                state
+                    .chatgpt_error
+                    .as_ref()
+                    .map(|err| text(format!("No se pudo conectar: {err}"))
+                        .size(12)
+                        .color(theme::DANGER)),
+                state.chatgpt_error.as_ref().map(|err| text(format!("No se pudo conectar: {err}"))
+                    .size(12)
+                    .color(theme::DANGER)),
                 container(secondary_button("Conectar", Some(Message::SignInChatGpt)))
                     .padding([6, 0]),
             ]
