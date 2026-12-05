@@ -38,9 +38,51 @@ fn main() -> iced::Result {
         // generalizar el lifetime de `&State`.
         .theme(theme::app_theme)
         .subscription(subscription)
+        .window(iced::window::Settings {
+            icon: load_window_icon(),
+            ..Default::default()
+        })
         .window_size((1280.0, 860.0))
         .centered()
         .run()
+}
+
+/// Decodifica el primer recurso DIB 32-bpp del `.ico` embebido como ícono de ventana.
+fn load_window_icon() -> Option<iced::window::Icon> {
+    const ICO: &[u8] = include_bytes!("../assets/icons/freereelsicon.ico");
+    if ICO.len() < 22 {
+        return None;
+    }
+    let w = if ICO[6] == 0 {
+        256u32
+    } else {
+        u32::from(ICO[6])
+    };
+    let h = if ICO[7] == 0 {
+        256u32
+    } else {
+        u32::from(ICO[7])
+    };
+    let offset = u32::from_le_bytes([ICO[18], ICO[19], ICO[20], ICO[21]]) as usize;
+    let header_size =
+        u32::from_le_bytes(*ICO.get(offset..offset + 4)?.first_chunk::<4>()?) as usize;
+    let bpp = u16::from_le_bytes(*ICO.get(offset + 14..offset + 16)?.first_chunk::<2>()?);
+    if header_size != 40 || bpp != 32 {
+        return None;
+    }
+    let pixels_start = offset + header_size;
+    let row_bytes = (w as usize) * 4;
+    let pixel_bytes = row_bytes * (h as usize);
+    let bgra = ICO.get(pixels_start..pixels_start + pixel_bytes)?;
+
+    let mut rgba = Vec::with_capacity(pixel_bytes);
+    for y in (0..h as usize).rev() {
+        let row = &bgra[y * row_bytes..(y + 1) * row_bytes];
+        for px in row.chunks_exact(4) {
+            rgba.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
+        }
+    }
+    iced::window::icon::from_rgba(rgba, w, h).ok()
 }
 
 fn subscription(state: &State) -> Subscription<Message> {
@@ -1428,9 +1470,12 @@ fn setup_chatgpt_item(state: &State) -> Element<'_, Message> {
                     .map(|err| text(format!("No se pudo conectar: {err}"))
                         .size(12)
                         .color(theme::DANGER)),
-                state.chatgpt_error.as_ref().map(|err| text(format!("No se pudo conectar: {err}"))
-                    .size(12)
-                    .color(theme::DANGER)),
+                state
+                    .chatgpt_error
+                    .as_ref()
+                    .map(|err| text(format!("No se pudo conectar: {err}"))
+                        .size(12)
+                        .color(theme::DANGER)),
                 container(secondary_button("Conectar", Some(Message::SignInChatGpt)))
                     .padding([6, 0]),
             ]

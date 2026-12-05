@@ -1,6 +1,6 @@
 [package]
 name = "freereels"
-version = "0.1.2"
+version = "0.1.4"
 edition = "2024"
 description = "Minimalist open-source desktop app that turns long videos into vertical short clips"
 rust-version = "1.88"
@@ -48,4 +48,7 @@ base64 = "0.23.1"
 getrandom = "0.2"
 url = "2"
 tract-onnx = "0.23"
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
 
