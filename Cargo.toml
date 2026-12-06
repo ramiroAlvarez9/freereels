@@ -1,6 +1,6 @@
 [package]
 name = "freereels"
-version = "0.1.4"
+version = "0.1.5"
 edition = "2024"
 description = "Minimalist open-source desktop app that turns long videos into vertical short clips"
 rust-version = "1.88"

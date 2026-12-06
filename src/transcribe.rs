@@ -124,27 +124,31 @@ impl Transcriber for AssemblyAi {
         Box::pin(async move {
             on_step(TranscribeStep::ExtractingAudio);
             let temp = tempfile::tempdir().context("no se pudo crear el temporal del audio")?;
-            let audio_path = temp.path().join("audio.m4a");
+            let temp_dir = temp.path().to_path_buf();
 
             log::info(format!(
-                "[transcribe] extrayendo audio con ffmpeg: {} -> {}",
-                path.display(),
-                audio_path.display()
+                "[transcribe] separando audio con ffmpeg: {}",
+                path.display()
             ));
             let t_extract = Instant::now();
             let ffmpeg = self.ffmpeg.clone();
             let source = path.to_path_buf();
-            let audio = audio_path.clone();
-            tokio::task::spawn_blocking(move || ffmpeg::extract_audio(&ffmpeg, &source, &audio))
-                .await
-                .context("la extracción de audio se cortó")??;
+            let audio_path = tokio::task::spawn_blocking(move || {
+                ffmpeg::extract_audio_for_upload(&ffmpeg, &source, &temp_dir)
+            })
+            .await
+            .context("la extracción de audio se cortó")??;
 
             let bytes = tokio::fs::read(&audio_path)
                 .await
                 .with_context(|| format!("no se pudo leer {}", audio_path.display()))?;
             let byte_len = bytes.len() as u64;
+            let file_name = audio_path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "audio".to_string());
             log::info(format!(
-                "[transcribe] audio extraído en {:.1}s ({:.2} MB)",
+                "[transcribe] audio listo en {:.1}s ({:.2} MB, {file_name})",
                 t_extract.elapsed().as_secs_f64(),
                 byte_len as f64 / (1024.0 * 1024.0)
             ));
@@ -153,7 +157,7 @@ impl Transcriber for AssemblyAi {
             let client = client();
             let t_upload = Instant::now();
             log::info(format!(
-                "[transcribe] subiendo {:.2} MB a {BASE}/upload (HTTP/1.1, connect_timeout=15s, timeout=180s)…",
+                "[transcribe] subiendo {:.2} MB a {BASE}/upload (HTTP/1.1, connect_timeout=15s, timeout=600s)…",
                 byte_len as f64 / (1024.0 * 1024.0)
             ));
             let audio_url = upload(&client, &self.key, bytes).await?;
@@ -223,9 +227,9 @@ async fn upload_to(
         .post(format!("{base}/upload"))
         .header("authorization", key)
         .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
-        // 3 minutos alcanzan para subir un m4a mono 64 kbps de varias horas; si
-        // la conexión se corta a mitad, fallamos rápido en vez de esperar 30 min.
-        .timeout(Duration::from_secs(180))
+        // 10 minutos alcanzan incluso para pistas copiadas sin recodificar (~100 MB)
+        // en conexiones domésticas lentas; si la red cae al conectar, `connect_timeout(15s)` corta rápido.
+        .timeout(Duration::from_secs(600))
         .body(bytes)
         .send()
         .await

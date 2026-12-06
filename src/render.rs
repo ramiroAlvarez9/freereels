@@ -298,7 +298,7 @@ pub fn audio_filter(duration_secs: f64) -> Option<String> {
     }
 }
 
-/// Argumentos completos de ffmpeg para renderizar un clip.
+/// Argumentos completos de ffmpeg para renderizar un clip (CPU `libx264`).
 ///
 /// Puro para poder verificar el detalle que más rompe: **`-ss` va antes de
 /// `-i`**. Con seek de entrada los timestamps del clip arrancan en 0, que es
@@ -311,8 +311,28 @@ pub fn render_args(
     filter: &str,
     has_audio: bool,
 ) -> Vec<OsString> {
+    render_args_with_encoder(
+        source,
+        out,
+        timing,
+        filter,
+        has_audio,
+        ffmpeg::VideoEncoder::Libx264,
+    )
+}
+
+/// Como [`render_args`], eligiendo entre CPU (`libx264`) y GPU NVIDIA (`h264_nvenc`).
+pub fn render_args_with_encoder(
+    source: &Path,
+    out: &Path,
+    timing: ClipTiming,
+    filter: &str,
+    has_audio: bool,
+    encoder: ffmpeg::VideoEncoder,
+) -> Vec<OsString> {
     let mut args: Vec<OsString> = vec![
         "-hide_banner".into(),
+        "-nostats".into(),
         "-y".into(),
         "-ss".into(),
         format!("{:.3}", timing.start_secs()).into(),
@@ -327,15 +347,35 @@ pub fn render_args(
         "0:a?".into(),
         "-vf".into(),
         filter.into(),
-        "-c:v".into(),
-        "libx264".into(),
-        "-preset".into(),
-        "medium".into(),
-        "-crf".into(),
-        "19".into(),
-        "-pix_fmt".into(),
-        "yuv420p".into(),
     ];
+
+    match encoder {
+        ffmpeg::VideoEncoder::Libx264 => {
+            args.extend([
+                "-c:v".into(),
+                "libx264".into(),
+                "-preset".into(),
+                "medium".into(),
+                "-crf".into(),
+                "19".into(),
+            ]);
+        }
+        ffmpeg::VideoEncoder::Nvenc => {
+            args.extend([
+                "-c:v".into(),
+                "h264_nvenc".into(),
+                "-preset".into(),
+                "p4".into(),
+                "-rc".into(),
+                "vbr".into(),
+                "-cq".into(),
+                "21".into(),
+                "-b:v".into(),
+                "0".into(),
+            ]);
+        }
+    }
+    args.extend(["-pix_fmt".into(), "yuv420p".into()]);
 
     if has_audio {
         args.extend(["-c:a".into(), "aac".into(), "-b:a".into(), "192k".into()]);
@@ -438,15 +478,42 @@ pub fn render_clip(ffmpeg: &Path, request: &RenderRequest<'_>) -> anyhow::Result
             .with_context(|| format!("no se pudo crear {}", parent.display()))?;
     }
 
-    let args = render_args(request.source, request.out, timing, &filter, info.has_audio);
-    ffmpeg::exec(ffmpeg, args).with_context(|| {
-        format!(
-            "ffmpeg falló al renderizar el clip {} ({}–{} ms)",
-            request.out.display(),
-            timing.start_ms,
-            timing.end_ms
-        )
-    })?;
+    let encoder = ffmpeg::preferred_video_encoder(ffmpeg);
+    let args = render_args_with_encoder(
+        request.source,
+        request.out,
+        timing,
+        &filter,
+        info.has_audio,
+        encoder,
+    );
+    if let Err(err) = ffmpeg::exec(ffmpeg, args) {
+        if encoder != ffmpeg::VideoEncoder::Libx264 {
+            crate::log::warn(format!(
+                "[render] {} falló ({err:#}); reintentando con libx264 en CPU",
+                encoder.as_str()
+            ));
+            let fallback =
+                render_args(request.source, request.out, timing, &filter, info.has_audio);
+            ffmpeg::exec(ffmpeg, fallback).with_context(|| {
+                format!(
+                    "ffmpeg falló al renderizar el clip {} ({}–{} ms)",
+                    request.out.display(),
+                    timing.start_ms,
+                    timing.end_ms
+                )
+            })?;
+        } else {
+            return Err(err).with_context(|| {
+                format!(
+                    "ffmpeg falló al renderizar el clip {} ({}–{} ms)",
+                    request.out.display(),
+                    timing.start_ms,
+                    timing.end_ms
+                )
+            });
+        }
+    }
 
     // Verificamos lo producido, no lo pedido: ffmpeg puede aceptar el comando
     // y devolver otra geometría.
@@ -847,5 +914,25 @@ mod tests {
         assert!(args[audio_filter + 1].contains("afade=t=in"));
         assert!(args.iter().any(|a| a == "+faststart"));
         assert_eq!(args.last().unwrap(), "out.mp4");
+    }
+
+    #[test]
+    fn render_args_use_nvenc_when_requested() {
+        let args = args_as_strings(&render_args_with_encoder(
+            Path::new("in.mp4"),
+            Path::new("out.mp4"),
+            ClipTiming {
+                start_ms: 0,
+                end_ms: 5_000,
+                truncated: false,
+            },
+            "crop=2:2:0:0",
+            true,
+            ffmpeg::VideoEncoder::Nvenc,
+        ));
+        assert!(args.windows(2).any(|w| w == ["-c:v", "h264_nvenc"]));
+        assert!(args.windows(2).any(|w| w == ["-preset", "p4"]));
+        assert!(args.windows(2).any(|w| w == ["-cq", "21"]));
+        assert!(!args.iter().any(|a| a == "libx264"));
     }
 }

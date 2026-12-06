@@ -1634,9 +1634,16 @@ pub async fn check_ffmpeg() -> FfmpegState {
     tokio::task::spawn_blocking(|| {
         let report = ffmpeg::doctor();
         match (report.resolved, report.capabilities, report.error) {
-            (Some(resolved), Some(caps), _) if caps.is_ready() => FfmpegState::Ready {
-                path: resolved.program().display().to_string(),
-            },
+            (Some(resolved), Some(caps), _) if caps.is_ready() => {
+                log::info(format!(
+                    "[ffmpeg] listo: {} (encoder={})",
+                    resolved.program().display(),
+                    caps.preferred_encoder().as_str()
+                ));
+                FfmpegState::Ready {
+                    path: resolved.program().display().to_string(),
+                }
+            }
             (_, _, Some(err)) => FfmpegState::Broken { message: err },
             (_, Some(caps), None) => FfmpegState::Broken {
                 message: format!("ffmpeg incompleto: falta {}", caps.missing().join(", ")),

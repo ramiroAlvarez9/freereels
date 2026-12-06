@@ -16,17 +16,55 @@ use std::process::{Command, Output, Stdio};
 /// Clave de la variable de entorno: permite apuntar a un ffmpeg propio.
 pub const ENV_OVERRIDE: &str = "FREEREELS_FFMPEG";
 
+/// Variable de entorno opcional para forzar el encoder de video (`nvenc` o `libx264`).
+pub const ENV_ENCODER: &str = "FREEREELS_ENCODER";
+
+/// Tope para copiar la pista de audio sin recodificar (~2.5 h a 128 kbps).
+/// Si la pista cruda pesa más (ej. PCM sin comprimir o multicanal pesado), se
+/// recodifica a AAC mono 64 kbps para no eternizar la subida HTTP.
+pub const MAX_STREAM_COPY_BYTES: u64 = 150 * 1024 * 1024;
+
+/// Codificador H.264 elegido para renderizar los clips.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum VideoEncoder {
+    #[default]
+    Libx264,
+    Nvenc,
+}
+
+impl VideoEncoder {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Libx264 => "libx264",
+            Self::Nvenc => "h264_nvenc",
+        }
+    }
+}
+
 /// Capacidades que la app necesita del binario.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Capabilities {
     pub has_ass_filter: bool,
     pub has_libx264: bool,
+    /// `true` si `h264_nvenc` funciona de verdad contra una GPU NVIDIA presente.
+    pub has_nvenc: bool,
 }
 
 impl Capabilities {
-    /// Todo lo que el pipeline exige hoy.
+    /// Todo lo que el pipeline exige hoy (`h264_nvenc` es aceleración opcional).
     pub fn is_ready(&self) -> bool {
         self.has_ass_filter && self.has_libx264
+    }
+
+    pub fn preferred_encoder(&self) -> VideoEncoder {
+        if let Some(forced) = parse_encoder_override(std::env::var(ENV_ENCODER).ok().as_deref()) {
+            return forced;
+        }
+        if self.has_nvenc {
+            VideoEncoder::Nvenc
+        } else {
+            VideoEncoder::Libx264
+        }
     }
 
     /// Qué falta, en lenguaje humano (para la pantalla de setup).
@@ -153,7 +191,88 @@ pub fn probe(program: &Path) -> anyhow::Result<Capabilities> {
     Ok(Capabilities {
         has_ass_filter: lists_token(&filters, "ass"),
         has_libx264: version.contains("--enable-libx264") || lists_token(&encoders, "libx264"),
+        has_nvenc: cached_has_nvenc(program),
     })
+}
+
+fn parse_encoder_override(raw: Option<&str>) -> Option<VideoEncoder> {
+    match raw?.trim().to_ascii_lowercase().as_str() {
+        "cpu" | "libx264" | "x264" => Some(VideoEncoder::Libx264),
+        "gpu" | "nvenc" | "h264_nvenc" => Some(VideoEncoder::Nvenc),
+        _ => None,
+    }
+}
+
+/// Devuelve el encoder H.264 preferido para `program`: `h264_nvenc` si hay GPU
+/// NVIDIA funcional (o si `FREEREELS_ENCODER` lo fuerza), y `libx264` en caso contrario.
+pub fn preferred_video_encoder(program: &Path) -> VideoEncoder {
+    if let Some(forced) = parse_encoder_override(std::env::var(ENV_ENCODER).ok().as_deref()) {
+        return forced;
+    }
+    if cached_has_nvenc(program) {
+        VideoEncoder::Nvenc
+    } else {
+        VideoEncoder::Libx264
+    }
+}
+
+fn cached_has_nvenc(program: &Path) -> bool {
+    use std::sync::{Mutex, OnceLock};
+
+    static CACHE: OnceLock<Mutex<Option<(PathBuf, bool)>>> = OnceLock::new();
+    let mutex = CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = mutex.lock()
+        && let Some((cached_path, ok)) = guard.as_ref()
+        && cached_path == program
+    {
+        return *ok;
+    }
+    let ok = probe_nvenc_smoke(program);
+    if let Ok(mut guard) = mutex.lock() {
+        *guard = Some((program.to_path_buf(), ok));
+    }
+    ok
+}
+
+/// Verifica con un encode real de 1 cuadro (256×256, por encima del mínimo de
+/// hardware de NVENC) que exista una GPU NVIDIA con driver compatible.
+///
+/// Solo mirar `ffmpeg -encoders` miente: las builds de Windows (`Gyan.FFmpeg`)
+/// listan `h264_nvenc` aunque la PC no tenga placa NVIDIA.
+fn probe_nvenc_smoke(program: &Path) -> bool {
+    if cfg!(target_os = "macos") {
+        return false;
+    }
+    exec(
+        program,
+        [
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=black:s=256x256:r=1:d=0.1",
+            "-frames:v",
+            "1",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:v",
+            "h264_nvenc",
+            "-preset",
+            "p4",
+            "-rc",
+            "vbr",
+            "-cq",
+            "21",
+            "-b:v",
+            "0",
+            "-f",
+            "null",
+            "-",
+        ],
+    )
+    .is_ok()
 }
 
 /// Ejecuta un programa y exige que termine con éxito.
@@ -247,18 +366,47 @@ pub struct VideoInfo {
     pub has_audio: bool,
 }
 
-/// Argumentos para extraer solo el audio, mono a 16 kHz.
+/// Argumentos para copiar la pista de audio cruda sin decodificar ni recodificar.
 ///
-/// AssemblyAI transcribe habla: no necesita el video. Extraer el audio antes de
-/// subir convierte un archivo de 2 h y varios GB (que excede el límite de
-/// 2.2 GB de `/v2/upload`) en ~60-100 MB, y evita leer el video entero en RAM.
+/// Separar el audio por remux (`-c:a copy`) tarda ~1 s en un podcast de 2 h en
+/// vez de minutos de CPU en un solo hilo. La GPU no interviene en audio (NVENC/NVDEC
+/// son exclusivos de video).
+pub fn audio_copy_args(source: &Path, out: &Path) -> Vec<OsString> {
+    let mut args: Vec<OsString> = vec![
+        "-hide_banner".into(),
+        "-nostats".into(),
+        "-y".into(),
+        "-vn".into(),
+        "-i".into(),
+        source.as_os_str().to_os_string(),
+        "-map".into(),
+        "0:a:0".into(),
+        "-c:a".into(),
+        "copy".into(),
+    ];
+    if out
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("m4a"))
+    {
+        args.extend(["-movflags".into(), "+faststart".into()]);
+    }
+    args.push(out.as_os_str().to_os_string());
+    args
+}
+
+/// Argumentos para extraer y recodificar el audio a AAC mono 16 kHz (fallback
+/// cuando la pista original no es copiable directo o supera [`MAX_STREAM_COPY_BYTES`]).
+///
+/// Usa `-aac_coder fast`: la búsqueda psicoacústica `twoloop` por defecto de
+/// ffmpeg es mucho más lenta y no aporta nada para reconocimiento de voz.
 pub fn audio_extract_args(source: &Path, out: &Path) -> Vec<OsString> {
     vec![
         "-hide_banner".into(),
+        "-nostats".into(),
         "-y".into(),
+        "-vn".into(),
         "-i".into(),
         source.as_os_str().to_os_string(),
-        "-vn".into(),
         // Sin pista de audio no hay nada que transcribir: que falle acá y no
         // con un error críptico de AssemblyAI.
         "-map".into(),
@@ -269,6 +417,8 @@ pub fn audio_extract_args(source: &Path, out: &Path) -> Vec<OsString> {
         "16000".into(),
         "-c:a".into(),
         "aac".into(),
+        "-aac_coder".into(),
+        "fast".into(),
         "-b:a".into(),
         "64k".into(),
         // `moov` al principio: algunos decodificadores solo miran la cabecera y
@@ -279,7 +429,59 @@ pub fn audio_extract_args(source: &Path, out: &Path) -> Vec<OsString> {
     ]
 }
 
-/// Extrae el audio de un video a `out` (m4a/AAC). Ver [`audio_extract_args`].
+fn copy_extension_for_codec(codec: &str) -> Option<&'static str> {
+    match codec {
+        "aac" => Some("m4a"),
+        "opus" | "vorbis" => Some("ogg"),
+        "mp3" => Some("mp3"),
+        _ => None,
+    }
+}
+
+fn valid_copied_file(path: &Path) -> bool {
+    std::fs::metadata(path)
+        .map(|m| m.len() > 0 && m.len() <= MAX_STREAM_COPY_BYTES)
+        .unwrap_or(false)
+}
+
+/// Extrae el audio de `source` dentro de `dir` eligiendo primero remux directo
+/// (`-c:a copy` a `.m4a`/`.ogg`/`.mp3`, ~50–100× más rápido) y cayendo a
+/// recodificación AAC rápida si el codec no es compatible o supera [`MAX_STREAM_COPY_BYTES`].
+pub fn extract_audio_for_upload(
+    program: &Path,
+    source: &Path,
+    dir: &Path,
+) -> anyhow::Result<PathBuf> {
+    std::fs::create_dir_all(dir).with_context(|| format!("no se pudo crear {}", dir.display()))?;
+
+    let probe_log = probe_raw_log(program, source)?;
+    if !parse_has_audio(&probe_log) {
+        anyhow::bail!(
+            "no se pudo extraer el audio de {} (no tiene pista de audio)",
+            source.display()
+        );
+    }
+
+    if let Some(ext) = parse_audio_codec(&probe_log).and_then(copy_extension_for_codec) {
+        let copied = dir.join(format!("audio.{ext}"));
+        if exec(program, audio_copy_args(source, &copied)).is_ok() && valid_copied_file(&copied) {
+            return Ok(copied);
+        }
+        let _ = std::fs::remove_file(&copied);
+    }
+
+    let transcoded = dir.join("audio.m4a");
+    exec(program, audio_extract_args(source, &transcoded)).with_context(|| {
+        format!(
+            "no se pudo extraer el audio de {} (¿tiene pista de audio?)",
+            source.display()
+        )
+    })?;
+    Ok(transcoded)
+}
+
+/// Extrae el audio de un video a `out` (intenta `-c:a copy` primero si la
+/// extensión lo soporta y cae a recodificación AAC rápida si hace falta).
 pub fn extract_audio(program: &Path, source: &Path, out: &Path) -> anyhow::Result<()> {
     if let Some(parent) = out.parent()
         && !parent.as_os_str().is_empty()
@@ -287,6 +489,16 @@ pub fn extract_audio(program: &Path, source: &Path, out: &Path) -> anyhow::Resul
         std::fs::create_dir_all(parent)
             .with_context(|| format!("no se pudo crear {}", parent.display()))?;
     }
+    let can_try_copy = out.extension().and_then(|e| e.to_str()).is_some_and(|ext| {
+        ext.eq_ignore_ascii_case("m4a")
+            || ext.eq_ignore_ascii_case("ogg")
+            || ext.eq_ignore_ascii_case("mp3")
+    });
+    if can_try_copy && exec(program, audio_copy_args(source, out)).is_ok() && valid_copied_file(out)
+    {
+        return Ok(());
+    }
+    let _ = std::fs::remove_file(out);
     exec(program, audio_extract_args(source, out)).with_context(|| {
         format!(
             "no se pudo extraer el audio de {} (¿tiene pista de audio?)",
@@ -305,10 +517,7 @@ pub fn ffprobe_duration(program: &Path, file: &Path) -> anyhow::Result<f64> {
     probe_video(program, file).map(|info| info.duration_secs)
 }
 
-/// Lee ancho, alto y duración con `ffmpeg -i`. No decodifica: ffmpeg imprime
-/// la metadata del stream y sale con error (no hay salida especificada), lo
-/// cual es esperado y no un fallo.
-pub fn probe_video(program: &Path, file: &Path) -> anyhow::Result<VideoInfo> {
+fn probe_raw_log(program: &Path, file: &Path) -> anyhow::Result<String> {
     let mut command = Command::new(program);
     command.args(["-hide_banner", "-i"]).arg(file);
     #[cfg(windows)]
@@ -319,7 +528,14 @@ pub fn probe_video(program: &Path, file: &Path) -> anyhow::Result<VideoInfo> {
     let output = command
         .output()
         .map_err(|e| anyhow::anyhow!("no se pudo ejecutar {}: {e}", program.display()))?;
-    let log = String::from_utf8_lossy(&output.stderr);
+    Ok(String::from_utf8_lossy(&output.stderr).into_owned())
+}
+
+/// Lee ancho, alto y duración con `ffmpeg -i`. No decodifica: ffmpeg imprime
+/// la metadata del stream y sale con error (no hay salida especificada), lo
+/// cual es esperado y no un fallo.
+pub fn probe_video(program: &Path, file: &Path) -> anyhow::Result<VideoInfo> {
+    let log = probe_raw_log(program, file)?;
     parse_video_info(&log).ok_or_else(|| {
         anyhow::anyhow!(
             "no se pudieron leer dimensiones/duración de {}",
@@ -369,8 +585,21 @@ pub fn parse_video_info(log: &str) -> Option<VideoInfo> {
 /// Busca "Audio:" dentro de una línea de stream, no en cualquier lado: un
 /// archivo de subtítulos o un metadato que diga "Audio:" no es una pista.
 fn parse_has_audio(log: &str) -> bool {
-    log.lines()
-        .any(|line| line.contains("Stream #") && line.contains("Audio:"))
+    parse_audio_codec(log).is_some()
+}
+
+/// Devuelve el codec de la primera pista de audio (ej. `"aac"`, `"opus"`, `"mp3"`).
+pub fn parse_audio_codec(log: &str) -> Option<&str> {
+    log.lines().find_map(|line| {
+        if !line.contains("Stream #") {
+            return None;
+        }
+        let (_, after) = line.split_once("Audio:")?;
+        after
+            .trim_start()
+            .split(|c: char| c.is_whitespace() || c == ',')
+            .find(|token| !token.is_empty())
+    })
 }
 
 /// `HH:MM:SS.cc` → segundos. `N/A` y basura devuelven `None`.
@@ -471,9 +700,74 @@ mod tests {
         let c = Capabilities {
             has_ass_filter: true,
             has_libx264: true,
+            has_nvenc: false,
         };
         assert!(c.is_ready());
         assert!(c.missing().is_empty());
+        assert_eq!(c.preferred_encoder(), VideoEncoder::Libx264);
+
+        let with_gpu = Capabilities {
+            has_nvenc: true,
+            ..c
+        };
+        if std::env::var_os(ENV_ENCODER).is_none() {
+            assert_eq!(with_gpu.preferred_encoder(), VideoEncoder::Nvenc);
+        }
+    }
+
+    #[test]
+    fn encoder_override_parses_cpu_and_gpu_aliases() {
+        assert_eq!(
+            parse_encoder_override(Some("nvenc")),
+            Some(VideoEncoder::Nvenc)
+        );
+        assert_eq!(
+            parse_encoder_override(Some("H264_NVENC")),
+            Some(VideoEncoder::Nvenc)
+        );
+        assert_eq!(
+            parse_encoder_override(Some("libx264")),
+            Some(VideoEncoder::Libx264)
+        );
+        assert_eq!(
+            parse_encoder_override(Some("cpu")),
+            Some(VideoEncoder::Libx264)
+        );
+        assert_eq!(parse_encoder_override(Some("auto")), None);
+        assert_eq!(parse_encoder_override(None), None);
+    }
+
+    #[test]
+    fn parses_audio_codec_and_copy_container() {
+        let aac_log = "  Stream #0:1[0x2](und): Audio: aac (LC), 48000 Hz, stereo, fltp, 128 kb/s";
+        let opus_log = "  Stream #0:1(eng): Audio: opus, 48000 Hz, stereo, fltp (default)";
+        let pcm_log = "  Stream #0:1: Audio: pcm_s16le, 48000 Hz, 2 channels, s16, 1536 kb/s";
+
+        assert_eq!(parse_audio_codec(aac_log), Some("aac"));
+        assert_eq!(copy_extension_for_codec("aac"), Some("m4a"));
+        assert_eq!(parse_audio_codec(opus_log), Some("opus"));
+        assert_eq!(copy_extension_for_codec("opus"), Some("ogg"));
+        assert_eq!(parse_audio_codec(pcm_log), Some("pcm_s16le"));
+        assert_eq!(copy_extension_for_codec("pcm_s16le"), None);
+    }
+
+    #[test]
+    fn audio_copy_args_remux_without_reencoding() {
+        let m4a: Vec<String> = audio_copy_args(Path::new("/v/in.mp4"), Path::new("/tmp/audio.m4a"))
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(m4a.contains(&"-vn".to_string()));
+        assert!(m4a.windows(2).any(|w| w == ["-c:a", "copy"]));
+        assert!(m4a.windows(2).any(|w| w == ["-movflags", "+faststart"]));
+
+        let ogg: Vec<String> =
+            audio_copy_args(Path::new("/v/in.webm"), Path::new("/tmp/audio.ogg"))
+                .iter()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+        assert!(ogg.windows(2).any(|w| w == ["-c:a", "copy"]));
+        assert!(!ogg.iter().any(|a| a == "-movflags"));
     }
 
     #[test]

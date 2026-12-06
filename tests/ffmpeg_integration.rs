@@ -496,6 +496,45 @@ fn audio_extraction_produces_a_small_audio_only_file() {
     );
     assert!(std::fs::metadata(&audio).unwrap().len() < 3_000_000);
 
+    // `extract_audio_for_upload`: copia AAC directo a `.m4a`, cae a AAC si la
+    // fuente trae PCM crudo (`mov`), y rechaza un video mudo.
+    let copy_dir = dir.join("upload-copy");
+    let copied =
+        freereels::ffmpeg::extract_audio_for_upload(&ffmpeg, &src, &copy_dir).expect("copy m4a");
+    assert_eq!(copied.extension().and_then(|e| e.to_str()), Some("m4a"));
+    assert!(copied.is_file());
+
+    let pcm_mov = dir.join("pcm.mov");
+    run_ffmpeg(
+        &ffmpeg,
+        &[
+            "-y".into(),
+            "-f".into(),
+            "lavfi".into(),
+            "-i".into(),
+            "color=c=black:s=160x120:d=1".into(),
+            "-f".into(),
+            "lavfi".into(),
+            "-i".into(),
+            "sine=f=440:d=1".into(),
+            "-c:v".into(),
+            "libx264".into(),
+            "-c:a".into(),
+            "pcm_s16le".into(),
+            pcm_mov.to_str().unwrap().into(),
+        ],
+    );
+    let fallback_dir = dir.join("upload-fallback");
+    let transcoded = freereels::ffmpeg::extract_audio_for_upload(&ffmpeg, &pcm_mov, &fallback_dir)
+        .expect("fallback PCM -> m4a");
+    assert_eq!(transcoded.extension().and_then(|e| e.to_str()), Some("m4a"));
+    assert!(transcoded.is_file());
+
+    let silent = make_source_with(&ffmpeg, &dir, 160, 120, 1.0, false);
+    assert!(
+        freereels::ffmpeg::extract_audio_for_upload(&ffmpeg, &silent, &dir.join("mudo")).is_err()
+    );
+
     let _ = std::fs::remove_dir_all(&dir);
 }
 
