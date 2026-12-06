@@ -16,7 +16,7 @@ use std::process::{Command, Output, Stdio};
 /// Clave de la variable de entorno: permite apuntar a un ffmpeg propio.
 pub const ENV_OVERRIDE: &str = "FREEREELS_FFMPEG";
 
-/// Variable de entorno opcional para forzar el encoder de video (`nvenc` o `libx264`).
+/// Variable de entorno opcional para forzar el encoder (`nvenc`, `amf`, `qsv`, `mf` o `libx264`).
 pub const ENV_ENCODER: &str = "FREEREELS_ENCODER";
 
 /// Tope para copiar la pista de audio sin recodificar (~2.5 h a 128 kbps).
@@ -25,18 +25,64 @@ pub const ENV_ENCODER: &str = "FREEREELS_ENCODER";
 pub const MAX_STREAM_COPY_BYTES: u64 = 150 * 1024 * 1024;
 
 /// Codificador H.264 elegido para renderizar los clips.
+///
+/// En Windows se prueban las GPUs dedicadas primero (`Nvenc`, `Amf`), luego
+/// integradas/Intel (`Qsv`), luego el fallback nativo DirectX/Media Foundation
+/// (`Mf` con `-hw_encoding 1`, que cubre incluso GPUs ARM/Adreno o builds sin SDK
+/// de fabricante) y finalmente `Libx264` en CPU.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum VideoEncoder {
     #[default]
     Libx264,
     Nvenc,
+    Amf,
+    Qsv,
+    Mf,
 }
 
 impl VideoEncoder {
+    /// Orden de prioridad de aceleración por hardware.
+    pub const GPU_PRIORITY: [Self; 4] = [Self::Nvenc, Self::Amf, Self::Qsv, Self::Mf];
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Libx264 => "libx264",
             Self::Nvenc => "h264_nvenc",
+            Self::Amf => "h264_amf",
+            Self::Qsv => "h264_qsv",
+            Self::Mf => "h264_mf",
+        }
+    }
+
+    /// Flags exactos de `-c:v ...` compartidos entre el smoke test y `render_clip`.
+    pub fn encode_args(self) -> &'static [&'static str] {
+        match self {
+            Self::Libx264 => &["-c:v", "libx264", "-preset", "medium", "-crf", "19"],
+            Self::Nvenc => &[
+                "-c:v",
+                "h264_nvenc",
+                "-preset",
+                "p4",
+                "-rc",
+                "vbr",
+                "-cq",
+                "21",
+                "-b:v",
+                "0",
+            ],
+            Self::Amf => &[
+                "-c:v", "h264_amf", "-quality", "balanced", "-rc", "cqp", "-qp_i", "20", "-qp_p",
+                "22",
+            ],
+            Self::Qsv => &[
+                "-c:v",
+                "h264_qsv",
+                "-preset",
+                "medium",
+                "-global_quality",
+                "21",
+            ],
+            Self::Mf => &["-c:v", "h264_mf", "-hw_encoding", "1", "-b:v", "6M"],
         }
     }
 }
@@ -46,12 +92,12 @@ impl VideoEncoder {
 pub struct Capabilities {
     pub has_ass_filter: bool,
     pub has_libx264: bool,
-    /// `true` si `h264_nvenc` funciona de verdad contra una GPU NVIDIA presente.
-    pub has_nvenc: bool,
+    /// Encoder de GPU verificado con un frame real (`None` si solo hay CPU).
+    pub gpu_encoder: Option<VideoEncoder>,
 }
 
 impl Capabilities {
-    /// Todo lo que el pipeline exige hoy (`h264_nvenc` es aceleración opcional).
+    /// Todo lo que el pipeline exige hoy (`gpu_encoder` es aceleración opcional).
     pub fn is_ready(&self) -> bool {
         self.has_ass_filter && self.has_libx264
     }
@@ -60,11 +106,7 @@ impl Capabilities {
         if let Some(forced) = parse_encoder_override(std::env::var(ENV_ENCODER).ok().as_deref()) {
             return forced;
         }
-        if self.has_nvenc {
-            VideoEncoder::Nvenc
-        } else {
-            VideoEncoder::Libx264
-        }
+        self.gpu_encoder.unwrap_or(VideoEncoder::Libx264)
     }
 
     /// Qué falta, en lenguaje humano (para la pantalla de setup).
@@ -191,89 +233,89 @@ pub fn probe(program: &Path) -> anyhow::Result<Capabilities> {
     Ok(Capabilities {
         has_ass_filter: lists_token(&filters, "ass"),
         has_libx264: version.contains("--enable-libx264") || lists_token(&encoders, "libx264"),
-        has_nvenc: cached_has_nvenc(program),
+        gpu_encoder: cached_gpu_encoder(program),
     })
 }
 
 fn parse_encoder_override(raw: Option<&str>) -> Option<VideoEncoder> {
     match raw?.trim().to_ascii_lowercase().as_str() {
         "cpu" | "libx264" | "x264" => Some(VideoEncoder::Libx264),
-        "gpu" | "nvenc" | "h264_nvenc" => Some(VideoEncoder::Nvenc),
+        "nvenc" | "h264_nvenc" | "nvidia" => Some(VideoEncoder::Nvenc),
+        "amf" | "h264_amf" | "amd" => Some(VideoEncoder::Amf),
+        "qsv" | "h264_qsv" | "intel" => Some(VideoEncoder::Qsv),
+        "mf" | "h264_mf" => Some(VideoEncoder::Mf),
         _ => None,
     }
 }
 
-/// Devuelve el encoder H.264 preferido para `program`: `h264_nvenc` si hay GPU
-/// NVIDIA funcional (o si `FREEREELS_ENCODER` lo fuerza), y `libx264` en caso contrario.
+/// Devuelve el encoder H.264 preferido para `program`: el primer encoder de GPU
+/// que funcione de verdad (NVIDIA → AMD → Intel → Media Foundation HW), o `libx264` en CPU.
 pub fn preferred_video_encoder(program: &Path) -> VideoEncoder {
     if let Some(forced) = parse_encoder_override(std::env::var(ENV_ENCODER).ok().as_deref()) {
         return forced;
     }
-    if cached_has_nvenc(program) {
-        VideoEncoder::Nvenc
-    } else {
-        VideoEncoder::Libx264
-    }
+    cached_gpu_encoder(program).unwrap_or(VideoEncoder::Libx264)
 }
 
-fn cached_has_nvenc(program: &Path) -> bool {
+fn cached_gpu_encoder(program: &Path) -> Option<VideoEncoder> {
     use std::sync::{Mutex, OnceLock};
 
-    static CACHE: OnceLock<Mutex<Option<(PathBuf, bool)>>> = OnceLock::new();
+    type CachedGpu = Option<(PathBuf, Option<VideoEncoder>)>;
+    static CACHE: OnceLock<Mutex<CachedGpu>> = OnceLock::new();
     let mutex = CACHE.get_or_init(|| Mutex::new(None));
     if let Ok(guard) = mutex.lock()
-        && let Some((cached_path, ok)) = guard.as_ref()
+        && let Some((cached_path, detected)) = guard.as_ref()
         && cached_path == program
     {
-        return *ok;
+        return *detected;
     }
-    let ok = probe_nvenc_smoke(program);
+    let detected = detect_gpu_encoder(program);
     if let Ok(mut guard) = mutex.lock() {
-        *guard = Some((program.to_path_buf(), ok));
+        *guard = Some((program.to_path_buf(), detected));
     }
-    ok
+    detected
 }
 
-/// Verifica con un encode real de 1 cuadro (256×256, por encima del mínimo de
-/// hardware de NVENC) que exista una GPU NVIDIA con driver compatible.
-///
-/// Solo mirar `ffmpeg -encoders` miente: las builds de Windows (`Gyan.FFmpeg`)
-/// listan `h264_nvenc` aunque la PC no tenga placa NVIDIA.
-fn probe_nvenc_smoke(program: &Path) -> bool {
+/// Prueba en orden `Nvenc → Amf → Qsv → Mf` codificando un cuadro real de
+/// 256×256. Solo mirar `ffmpeg -encoders` miente: las builds de Windows listan
+/// todos los encoders aunque la PC no tenga esa placa ni driver instalado.
+fn detect_gpu_encoder(program: &Path) -> Option<VideoEncoder> {
     if cfg!(target_os = "macos") {
-        return false;
+        return None;
     }
-    exec(
-        program,
-        [
-            "-nostdin",
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-f",
-            "lavfi",
-            "-i",
-            "color=c=black:s=256x256:r=1:d=0.1",
-            "-frames:v",
-            "1",
-            "-pix_fmt",
-            "yuv420p",
-            "-c:v",
-            "h264_nvenc",
-            "-preset",
-            "p4",
-            "-rc",
-            "vbr",
-            "-cq",
-            "21",
-            "-b:v",
-            "0",
-            "-f",
-            "null",
-            "-",
-        ],
-    )
-    .is_ok()
+    let declared = run(program, &["-nostdin", "-hide_banner", "-encoders"]).unwrap_or_default();
+    for candidate in VideoEncoder::GPU_PRIORITY {
+        if !cfg!(windows) && candidate == VideoEncoder::Mf {
+            continue;
+        }
+        if !declared.is_empty() && !lists_token(&declared, candidate.as_str()) {
+            continue;
+        }
+        if probe_encoder_smoke(program, candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn probe_encoder_smoke(program: &Path, encoder: VideoEncoder) -> bool {
+    let mut args: Vec<&str> = vec![
+        "-nostdin",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=black:s=256x256:r=1:d=0.1",
+        "-frames:v",
+        "1",
+        "-pix_fmt",
+        "yuv420p",
+    ];
+    args.extend_from_slice(encoder.encode_args());
+    args.extend_from_slice(&["-f", "null", "-"]);
+    exec(program, args).is_ok()
 }
 
 /// Ejecuta un programa y exige que termine con éxito.
@@ -846,31 +888,35 @@ mod tests {
         let c = Capabilities {
             has_ass_filter: true,
             has_libx264: true,
-            has_nvenc: false,
+            gpu_encoder: None,
         };
         assert!(c.is_ready());
         assert!(c.missing().is_empty());
         assert_eq!(c.preferred_encoder(), VideoEncoder::Libx264);
 
-        let with_gpu = Capabilities {
-            has_nvenc: true,
-            ..c
-        };
-        if std::env::var_os(ENV_ENCODER).is_none() {
-            assert_eq!(with_gpu.preferred_encoder(), VideoEncoder::Nvenc);
+        for gpu in VideoEncoder::GPU_PRIORITY {
+            let with_gpu = Capabilities {
+                gpu_encoder: Some(gpu),
+                ..c
+            };
+            if std::env::var_os(ENV_ENCODER).is_none() {
+                assert_eq!(with_gpu.preferred_encoder(), gpu);
+            }
         }
     }
 
     #[test]
-    fn encoder_override_parses_cpu_and_gpu_aliases() {
+    fn encoder_override_parses_cpu_and_all_gpu_vendors() {
         assert_eq!(
             parse_encoder_override(Some("nvenc")),
             Some(VideoEncoder::Nvenc)
         );
+        assert_eq!(parse_encoder_override(Some("amd")), Some(VideoEncoder::Amf));
         assert_eq!(
-            parse_encoder_override(Some("H264_NVENC")),
-            Some(VideoEncoder::Nvenc)
+            parse_encoder_override(Some("h264_qsv")),
+            Some(VideoEncoder::Qsv)
         );
+        assert_eq!(parse_encoder_override(Some("mf")), Some(VideoEncoder::Mf));
         assert_eq!(
             parse_encoder_override(Some("libx264")),
             Some(VideoEncoder::Libx264)

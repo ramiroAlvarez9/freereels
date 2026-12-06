@@ -321,7 +321,7 @@ pub fn render_args(
     )
 }
 
-/// Como [`render_args`], eligiendo entre CPU (`libx264`) y GPU NVIDIA (`h264_nvenc`).
+/// Como [`render_args`], eligiendo entre CPU (`libx264`) y GPU (`nvenc`/`amf`/`qsv`/`mf`).
 pub fn render_args_with_encoder(
     source: &Path,
     out: &Path,
@@ -350,32 +350,7 @@ pub fn render_args_with_encoder(
         filter.into(),
     ];
 
-    match encoder {
-        ffmpeg::VideoEncoder::Libx264 => {
-            args.extend([
-                "-c:v".into(),
-                "libx264".into(),
-                "-preset".into(),
-                "medium".into(),
-                "-crf".into(),
-                "19".into(),
-            ]);
-        }
-        ffmpeg::VideoEncoder::Nvenc => {
-            args.extend([
-                "-c:v".into(),
-                "h264_nvenc".into(),
-                "-preset".into(),
-                "p4".into(),
-                "-rc".into(),
-                "vbr".into(),
-                "-cq".into(),
-                "21".into(),
-                "-b:v".into(),
-                "0".into(),
-            ]);
-        }
-    }
+    args.extend(encoder.encode_args().iter().map(Into::into));
     args.extend(["-pix_fmt".into(), "yuv420p".into()]);
 
     if has_audio {
@@ -918,22 +893,28 @@ mod tests {
     }
 
     #[test]
-    fn render_args_use_nvenc_when_requested() {
-        let args = args_as_strings(&render_args_with_encoder(
-            Path::new("in.mp4"),
-            Path::new("out.mp4"),
-            ClipTiming {
-                start_ms: 0,
-                end_ms: 5_000,
-                truncated: false,
-            },
-            "crop=2:2:0:0",
-            true,
-            ffmpeg::VideoEncoder::Nvenc,
-        ));
-        assert!(args.windows(2).any(|w| w == ["-c:v", "h264_nvenc"]));
-        assert!(args.windows(2).any(|w| w == ["-preset", "p4"]));
-        assert!(args.windows(2).any(|w| w == ["-cq", "21"]));
-        assert!(!args.iter().any(|a| a == "libx264"));
+    fn render_args_support_every_gpu_encoder() {
+        let timing = ClipTiming {
+            start_ms: 0,
+            end_ms: 5_000,
+            truncated: false,
+        };
+        for (enc, expected_codec) in [
+            (ffmpeg::VideoEncoder::Nvenc, "h264_nvenc"),
+            (ffmpeg::VideoEncoder::Amf, "h264_amf"),
+            (ffmpeg::VideoEncoder::Qsv, "h264_qsv"),
+            (ffmpeg::VideoEncoder::Mf, "h264_mf"),
+        ] {
+            let args = args_as_strings(&render_args_with_encoder(
+                Path::new("in.mp4"),
+                Path::new("out.mp4"),
+                timing,
+                "crop=2:2:0:0",
+                true,
+                enc,
+            ));
+            assert!(args.windows(2).any(|w| w == ["-c:v", expected_codec]));
+            assert!(!args.iter().any(|a| a == "libx264"));
+        }
     }
 }
