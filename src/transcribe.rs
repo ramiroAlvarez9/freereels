@@ -131,13 +131,8 @@ impl Transcriber for AssemblyAi {
                 path.display()
             ));
             let t_extract = Instant::now();
-            let ffmpeg = self.ffmpeg.clone();
-            let source = path.to_path_buf();
-            let audio_path = tokio::task::spawn_blocking(move || {
-                ffmpeg::extract_audio_for_upload(&ffmpeg, &source, &temp_dir)
-            })
-            .await
-            .context("la extracción de audio se cortó")??;
+            let audio_path =
+                ffmpeg::extract_audio_for_upload_async(&self.ffmpeg, path, &temp_dir).await?;
 
             let bytes = tokio::fs::read(&audio_path)
                 .await

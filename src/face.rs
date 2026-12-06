@@ -433,6 +433,7 @@ pub fn sample_frames_args(
     sample_h: u32,
 ) -> Vec<OsString> {
     vec![
+        "-nostdin".into(),
         "-hide_banner".into(),
         "-loglevel".into(),
         "error".into(),

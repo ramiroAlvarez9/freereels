@@ -1848,6 +1848,7 @@ async fn extract_style_preview(
         let expected = (STYLE_PREVIEW_IMG_W as usize) * (STYLE_PREVIEW_IMG_H as usize) * 4;
         let mut cmd = std::process::Command::new(&ffmpeg);
         cmd.args([
+            "-nostdin",
             "-hide_banner",
             "-loglevel",
             "error",
@@ -1856,6 +1857,7 @@ async fn extract_style_preview(
             "-i",
         ])
         .arg(&source)
+        .stdin( std::process::Stdio::null() )
         .args([
             "-frames:v",
             "1",
@@ -1903,6 +1905,7 @@ fn extract_poster_rgba(
     let vf = format!("scale={frame_w}:{frame_h}");
     let mut cmd = std::process::Command::new(ffmpeg);
     cmd.args([
+        "-nostdin",
         "-hide_banner",
         "-loglevel",
         "error",
@@ -1911,6 +1914,7 @@ fn extract_poster_rgba(
         "-i",
     ])
     .arg(source)
+    .stdin(std::process::Stdio::null())
     .args([
         "-frames:v",
         "1",
@@ -2012,6 +2016,7 @@ async fn stream_candidate_preview(
     // para que el corte coincida exactamente con `[start_ms, end_ms]`.
     let mut cmd = tokio::process::Command::new(&ffmpeg);
     cmd.args([
+        "-nostdin",
         "-hide_banner",
         "-loglevel",
         "error",
@@ -2114,6 +2119,7 @@ async fn extract_preview_wav(
     let wav = temp.path().join("preview.wav");
     let mut cmd = tokio::process::Command::new(ffmpeg);
     cmd.args([
+        "-nostdin",
         "-hide_banner",
         "-loglevel",
         "error",

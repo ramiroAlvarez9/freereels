@@ -179,13 +179,13 @@ fn find_in_path(name: &str, path_var: Option<std::ffi::OsString>) -> Option<Reso
 /// binario sirve. Es la única forma confiable: el nombre del binario no dice
 /// nada y las builds varían.
 pub fn probe(program: &Path) -> anyhow::Result<Capabilities> {
-    let version = run(program, &["-hide_banner", "-version"])?;
-    let filters = run(program, &["-hide_banner", "-filters"])?;
+    let version = run(program, &["-nostdin", "-hide_banner", "-version"])?;
+    let filters = run(program, &["-nostdin", "-hide_banner", "-filters"])?;
     let encoders = if version.contains("--enable-libx264") {
         // La build declara libx264: no hace falta listar encoders.
         String::new()
     } else {
-        run(program, &["-hide_banner", "-encoders"])?
+        run(program, &["-nostdin", "-hide_banner", "-encoders"])?
     };
 
     Ok(Capabilities {
@@ -246,6 +246,7 @@ fn probe_nvenc_smoke(program: &Path) -> bool {
     exec(
         program,
         [
+            "-nostdin",
             "-hide_banner",
             "-loglevel",
             "error",
@@ -373,6 +374,7 @@ pub struct VideoInfo {
 /// son exclusivos de video).
 pub fn audio_copy_args(source: &Path, out: &Path) -> Vec<OsString> {
     let mut args: Vec<OsString> = vec![
+        "-nostdin".into(),
         "-hide_banner".into(),
         "-nostats".into(),
         "-y".into(),
@@ -401,6 +403,7 @@ pub fn audio_copy_args(source: &Path, out: &Path) -> Vec<OsString> {
 /// ffmpeg es mucho más lenta y no aporta nada para reconocimiento de voz.
 pub fn audio_extract_args(source: &Path, out: &Path) -> Vec<OsString> {
     vec![
+        "-nostdin".into(),
         "-hide_banner".into(),
         "-nostats".into(),
         "-y".into(),
@@ -480,6 +483,146 @@ pub fn extract_audio_for_upload(
     Ok(transcoded)
 }
 
+/// Versión asíncrona de [`extract_audio_for_upload`] con `kill_on_drop(true)` y
+/// timeout por etapa: si el usuario toca «Cancelar» o `ffmpeg` se cuelga en
+/// Windows (contenedor corrupto, OneDrive bloqueado, etc.), el proceso hijo se
+/// termina de inmediato en vez de quedar vivo por 25 minutos.
+pub async fn extract_audio_for_upload_async(
+    program: &Path,
+    source: &Path,
+    dir: &Path,
+) -> anyhow::Result<PathBuf> {
+    use std::time::Duration;
+
+    tokio::fs::create_dir_all(dir)
+        .await
+        .with_context(|| format!("no se pudo crear {}", dir.display()))?;
+
+    let probe_log = probe_raw_log_async(program, source, Duration::from_secs(30)).await?;
+    if !parse_has_audio(&probe_log) {
+        anyhow::bail!(
+            "no se pudo extraer el audio de {} (no tiene pista de audio)",
+            source.display()
+        );
+    }
+
+    if let Some(ext) = parse_audio_codec(&probe_log).and_then(copy_extension_for_codec) {
+        let copied = dir.join(format!("audio.{ext}"));
+        if exec_async(
+            program,
+            audio_copy_args(source, &copied),
+            Duration::from_secs(120),
+        )
+        .await
+        .is_ok()
+            && valid_copied_file(&copied)
+        {
+            return Ok(copied);
+        }
+        let _ = tokio::fs::remove_file(&copied).await;
+    }
+
+    let transcoded = dir.join("audio.m4a");
+    exec_async(
+        program,
+        audio_extract_args(source, &transcoded),
+        Duration::from_secs(300),
+    )
+    .await
+    .with_context(|| {
+        format!(
+            "no se pudo extraer el audio de {} (¿tiene pista de audio?)",
+            source.display()
+        )
+    })?;
+    Ok(transcoded)
+}
+
+async fn exec_async<I, S>(
+    program: &Path,
+    args: I,
+    timeout: std::time::Duration,
+) -> anyhow::Result<Output>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    let args: Vec<OsString> = args
+        .into_iter()
+        .map(|arg| arg.as_ref().to_os_string())
+        .collect();
+
+    let mut command = tokio::process::Command::new(program);
+    command
+        .args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    {
+        command.creation_flags(0x0800_0000);
+    }
+    let child = command
+        .spawn()
+        .map_err(|e| anyhow::anyhow!("no se pudo ejecutar {}: {e}", program.display()))?;
+
+    let output = tokio::time::timeout(timeout, child.wait_with_output())
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "{} excedió el tiempo límite ({}s) y fue terminado",
+                program.display(),
+                timeout.as_secs()
+            )
+        })?
+        .map_err(|e| anyhow::anyhow!("error esperando a {}: {e}", program.display()))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let log = if stderr.trim().is_empty() {
+            &stdout
+        } else {
+            &stderr
+        };
+        anyhow::bail!(
+            "{} falló ({}):\n{}",
+            program.display(),
+            output.status,
+            tail(log, MAX_ERROR_LOG_CHARS)
+        );
+    }
+    Ok(output)
+}
+
+async fn probe_raw_log_async(
+    program: &Path,
+    file: &Path,
+    timeout: std::time::Duration,
+) -> anyhow::Result<String> {
+    let mut command = tokio::process::Command::new(program);
+    command
+        .args(["-nostdin", "-hide_banner", "-i"])
+        .arg(file)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    {
+        command.creation_flags(0x0800_0000);
+    }
+    let child = command
+        .spawn()
+        .map_err(|e| anyhow::anyhow!("no se pudo ejecutar {}: {e}", program.display()))?;
+    let output = tokio::time::timeout(timeout, child.wait_with_output())
+        .await
+        .map_err(|_| anyhow::anyhow!("{} tardó demasiado leyendo cabecera", program.display()))?
+        .map_err(|e| anyhow::anyhow!("no se pudo leer salida de {}: {e}", program.display()))?;
+    Ok(String::from_utf8_lossy(&output.stderr).into_owned())
+}
+
 /// Extrae el audio de un video a `out` (intenta `-c:a copy` primero si la
 /// extensión lo soporta y cae a recodificación AAC rápida si hace falta).
 pub fn extract_audio(program: &Path, source: &Path, out: &Path) -> anyhow::Result<()> {
@@ -519,7 +662,10 @@ pub fn ffprobe_duration(program: &Path, file: &Path) -> anyhow::Result<f64> {
 
 fn probe_raw_log(program: &Path, file: &Path) -> anyhow::Result<String> {
     let mut command = Command::new(program);
-    command.args(["-hide_banner", "-i"]).arg(file);
+    command
+        .args(["-nostdin", "-hide_banner", "-i"])
+        .arg(file)
+        .stdin(Stdio::null());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;

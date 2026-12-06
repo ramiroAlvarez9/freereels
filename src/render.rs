@@ -331,6 +331,7 @@ pub fn render_args_with_encoder(
     encoder: ffmpeg::VideoEncoder,
 ) -> Vec<OsString> {
     let mut args: Vec<OsString> = vec![
+        "-nostdin".into(),
         "-hide_banner".into(),
         "-nostats".into(),
         "-y".into(),
